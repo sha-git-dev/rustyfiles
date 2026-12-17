@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
-    FOLDERID_Profile, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Profile, FOLDERID_PublicDesktop, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows::core::GUID;
 
@@ -83,6 +83,16 @@ pub fn known_folders() -> Vec<(KnownFolder, PathBuf)> {
         .iter()
         .filter_map(|k| k.path().map(|p| (*k, p)))
         .collect()
+}
+
+/// The Public (all users) Desktop folder (`FOLDERID_PublicDesktop`, typically `C:\Users\Public\Desktop`).
+pub fn public_desktop_path() -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_PublicDesktop, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(PathBuf::from)
+    }
 }
 
 #[cfg(test)]

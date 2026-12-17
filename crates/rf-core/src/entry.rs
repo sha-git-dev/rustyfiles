@@ -115,9 +115,9 @@ impl Filter {
         if !self.show_system && e.is_system() && e.is_hidden() {
             return false;
         }
-        // (a shortcut is kept whatever the type filter: it may lead to a folder, and Windows' own dialog shows it; issue 1298)
+        // (a shortcut is kept whatever the filter: it may lead to a folder, and Windows' own Open/Save and Folder dialogs show it; issue 1298)
         let shortcut = &*e.ext == "lnk";
-        if !e.is_dir() && (self.folders_only || (!self.patterns.is_empty() && !shortcut && !matches_patterns(&self.patterns, &e.name))) {
+        if !e.is_dir() && !shortcut && (self.folders_only || (!self.patterns.is_empty() && !matches_patterns(&self.patterns, &e.name))) {
             return false;
         }
         // the shown (localized) name or the real one: "İndir" and "Down" both find Downloads
@@ -346,8 +346,8 @@ mod tests {
         assert_eq!(&k.name[..k.stem_len()], "a");
     }
 
-    /// Issue 1298: an Open/Save dialog's type filter keeps shortcuts, which may lead to a folder (Windows' own dialog shows them);
-    /// a folder picker still lists folders only.
+    /// Issue 1298: Open/Save type filters and folder pickers keep `.lnk` shortcuts because a shortcut can point to a folder
+    /// (matching Windows' own dialogs), while regular files stay hidden.
     #[test]
     fn a_dialog_type_filter_keeps_shortcuts() {
         let link = Entry::new("Projeler.lnk", EntryKind::File, 0, 0, 0, 0);
@@ -356,7 +356,8 @@ mod tests {
         assert!(f.accepts(&link));
         assert!(!f.accepts(&other));
         let folders = Filter { folders_only: true, ..Default::default() };
-        assert!(!folders.accepts(&link));
+        assert!(folders.accepts(&link));
+        assert!(!folders.accepts(&other));
     }
 
     #[test]

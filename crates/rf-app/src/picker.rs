@@ -748,11 +748,48 @@ pub(crate) fn renamed_for_type(name: &str, old: &str, new: &str) -> Option<Strin
     of_old.then(|| format!("{stem}.{to}"))
 }
 
-/// Keeps the name box in step with the selection (files when opening or saving, a folder when
+fn is_lnk_path(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+/// If `sel` is a single selected `.lnk` file, returns its path (preserving the entry's true directory, e.g. Public Desktop).
+fn selected_shortcut(sel: &[(PathBuf, bool)]) -> Option<PathBuf> {
+    match sel {
+        [(p, false)] if is_lnk_path(p) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// In `Mode::Folder`, finds a `.lnk` shortcut that the user either selected in the list or typed into the Folder box.
+/// Returns `(link_path, from_selection)` so an explicit non-folder `.lnk` selection does not silently pick the parent folder.
+fn folder_shortcut_candidate(dir: Option<&Path>, sel: &[(PathBuf, bool)], text: &str) -> Option<(PathBuf, bool)> {
+    let trimmed = text.trim();
+    if let Some(sel_link) = selected_shortcut(sel) {
+        let matches_box = trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(&names_text(std::slice::from_ref(&sel_link)))
+            || sel_link.file_stem().is_some_and(|s| trimmed.eq_ignore_ascii_case(&s.to_string_lossy()));
+        if matches_box {
+            return Some((sel_link, true));
+        }
+    }
+    typed_shortcut(dir, trimmed).map(|p| (p, false))
+}
+
+/// Keeps the name box in step with the selection (files when opening or saving, a folder or folder shortcut when
 /// picking one).
 fn sync_name(ws: &Workspace, s: &PickSession, window: &mut Window, cx: &mut App) {
     let sel = selection(ws, cx);
-    let wanted: Vec<PathBuf> = sel.iter().filter(|(_, dir)| *dir == (s.req.mode == Mode::Folder)).map(|(p, _)| p.clone()).collect();
+    let wanted: Vec<PathBuf> = sel
+        .iter()
+        .filter(|(p, dir)| {
+            if s.req.mode == Mode::Folder {
+                *dir || is_lnk_path(p)
+            } else {
+                !*dir
+            }
+        })
+        .map(|(p, _)| p.clone())
+        .collect();
     // An app that takes a folder too: a folder selected after a file takes the file's name out of the box, so that the box and the
     // button ("Select Folder") do not say two things.
     if takes_folders(&s.req) && matches!(sel.as_slice(), [(_, true)]) && !s.last_selection.borrow().is_empty() {
@@ -839,13 +876,32 @@ fn valid_save_target(target: &Path) -> bool {
 
 pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(s) = ws.picker() else { return };
-    // A name typed in the file name box that is a shortcut's ("Projects" with Projects.lnk here): one to a folder goes there, as in
-    // Windows' own dialog (a sponsor's mail, 2026-12-07: a folder of shortcuts to get around with, and the save made
-    // "Projects.lnk.pdf" in it). The link is read off the UI thread; anything else goes on as typed.
-    if !matches!(s.req.mode, Mode::Folder) {
-        let dir = ws.active_view().read(cx).current_dir();
-        let text = s.name.read(cx).value().trim().to_string();
-        if let Some(link) = typed_shortcut(dir.as_deref(), &text).filter(|l| l.is_file()) {
+    let dir = ws.active_view().read(cx).current_dir();
+    let text = s.name.read(cx).value().trim().to_string();
+    let sel = selection(ws, cx);
+    // A `.lnk` selected or typed in a folder picker resolves to its target folder (matching Windows' FOS_PICKFOLDERS dialog).
+    if matches!(s.req.mode, Mode::Folder) {
+        if let Some((link, from_selection)) = folder_shortcut_candidate(dir.as_deref(), &sel, &text).filter(|(l, _)| l.is_file()) {
+            cx.spawn_in(window, async move |ws, cx| {
+                let folder = cx.background_executor().spawn(async move { crate::folder_view::shortcut_folder(&link) }).await;
+                let _ = ws.update_in(cx, |ws, window, cx| match folder {
+                    Some(to) => finish(ws, vec![to], window, cx),
+                    None if from_selection => tell(t!("Bir klasöre girin ya da bir klasör seçin."), window, cx),
+                    None => accept_as_typed(ws, window, cx),
+                });
+            })
+            .detach();
+            return;
+        }
+    } else {
+        // A name typed (or selected) in the file name box that is a shortcut's ("Projects" with Projects.lnk here): one to a folder
+        // goes there, as in Windows' own dialog (a sponsor's mail, 2026-12-07: a folder of shortcuts to get around with, and the save
+        // made "Projects.lnk.pdf" in it). The link is read off the UI thread; anything else goes on as typed.
+        let link = selected_shortcut(&sel)
+            .filter(|p| text.eq_ignore_ascii_case(&names_text(std::slice::from_ref(p))))
+            .or_else(|| typed_shortcut(dir.as_deref(), &text))
+            .filter(|l| l.is_file());
+        if let Some(link) = link {
             let name = s.name.clone();
             cx.spawn_in(window, async move |ws, cx| {
                 let folder = cx.background_executor().spawn(async move { crate::folder_view::shortcut_folder(&link) }).await;
@@ -1154,7 +1210,27 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{folder_choice, names_text, parse_names, renamed_for_type, resolve, save_ext, typed_shortcut, valid_save_target};
+    use super::{folder_choice, folder_shortcut_candidate, names_text, parse_names, renamed_for_type, resolve, save_ext, typed_shortcut, valid_save_target};
+
+    #[test]
+    fn folder_picker_detects_selected_or_typed_shortcut_candidates() {
+        let desktop = Path::new(r"C:\Users\me\Desktop");
+        let public_link = (PathBuf::from(r"C:\Users\Public\Desktop\Coding Projects.lnk"), false);
+        assert_eq!(
+            folder_shortcut_candidate(Some(desktop), &[public_link.clone()], "Coding Projects.lnk"),
+            Some((public_link.0.clone(), true)),
+            "selected Public Desktop shortcut keeps its true path"
+        );
+        assert_eq!(
+            folder_shortcut_candidate(Some(desktop), &[public_link.clone()], "Coding Projects"),
+            Some((public_link.0.clone(), true)),
+        );
+        assert_eq!(
+            folder_shortcut_candidate(Some(desktop), &[], "Coding Projects"),
+            Some((PathBuf::from(r"C:\Users\me\Desktop\Coding Projects.lnk"), false)),
+        );
+        assert_eq!(folder_shortcut_candidate(Some(desktop), &[], ""), None);
+    }
 
     /// A name typed into the file name box may be a shortcut's (a folder of shortcuts to get around with, as in Windows' own
     /// dialog): "Projects" names "Projects.lnk" when there is one, and "Projects.lnk" itself; a path too.

@@ -1410,13 +1410,13 @@ pub struct FolderView {
     first_click: Option<FirstClick>,
     /// Counts the listings shown (every `load`): a click belongs to the listing it was made in.
     load_serial: u64,
-    /// Entries of an in-flight background refresh (swapped in atomically when complete).
-    soft_pending: Option<Vec<Entry>>,
+    /// Entries (and optional per-entry parent paths) of an in-flight background refresh (swapped in atomically when complete).
+    soft_pending: Option<(Vec<Entry>, Vec<Arc<std::path::Path>>)>,
     /// When Space opened Quick Look (a long press closes it again on release).
     space_hold: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
     soft_started: Instant,
-    _watch: Option<rf_win::watch::DirWatch>,
+    _watch: Vec<rf_win::watch::DirWatch>,
     _watch_task: Option<Task<()>>,
     pub renaming: Option<(u32, RenameInput)>,
     /// Several items renamed in place at once (`multi_rename.rs`); `renaming` is then the leading item's box.
@@ -1807,7 +1807,7 @@ impl FolderView {
             soft_pending: None,
             space_hold: None,
             soft_started: Instant::now(),
-            _watch: None,
+            _watch: Vec::new(),
             _watch_task: None,
             renaming: None,
             multi: None,
@@ -2813,7 +2813,7 @@ impl FolderView {
         }
         let Some(path) = self.location().path().filter(|p| !rf_win::ftp::is_remote(p)) else { return };
         let Some(remote) = touched.changed(path) else { return };
-        if !remote && self._watch.is_some() {
+        if !remote && !self._watch.is_empty() {
             return;
         }
         if !self.loading {
@@ -2879,7 +2879,7 @@ impl FolderView {
                     return;
                 }
                 v.parents = parents;
-                v.swap_in(entries, None, None, cx);
+                v.swap_in(entries, None, None, None, cx);
             });
         })
         .detach();
@@ -2924,7 +2924,7 @@ impl FolderView {
     }
 
     fn start_watch(&mut self, cx: &mut Context<Self>) {
-        self._watch = None;
+        self._watch.clear();
         self._watch_task = None;
         if self.is_search() {
             return;
@@ -2934,10 +2934,10 @@ impl FolderView {
             return; // no change notifications over FTP; F5 refreshes
         }
         let (tx, mut rx) = mpsc::unbounded::<Option<Vec<(String, Option<Entry>)>>>();
-        // a plain folder is patched with what changed; inside an archive it is listed again
+        // a plain folder is patched with what changed; inside an archive (or merged Desktop) it is listed again
         // (read from the names alone: asking the disk here, on the UI thread, held the window for the seconds a WSL distribution
         // needs to start; a folder that is merely named like an archive is just listed again on a change)
-        let patchable = !crate::nav_touch::may_hold_archive(&path);
+        let base_patchable = !crate::nav_touch::may_hold_archive(&path);
         // Opening the directory handle can block (offline network share): do it off the UI thread.
         let setup = cx.background_spawn(async move {
             // A folder inside an archive has no directory handle to watch: its own folder watches the archive file instead, and a
@@ -2952,28 +2952,45 @@ impl FolderView {
                         let _ = tx.unbounded_send(None);
                     }
                 });
-                return watched.map_err(|e| watch_failed(&dir, &e)).ok();
+                return watched.map_err(|e| watch_failed(&dir, &e)).ok().map(|w| vec![w]).unwrap_or_default();
             }
+            let companion = public_desktop_companion(&path);
+            let patchable = base_patchable && companion.is_none();
+            let mut watches = Vec::new();
             let dir = path.clone();
-            rf_win::watch::watch_dir_changes(&path, std::time::Duration::from_millis(150), move |ch| {
+            let tx_main = tx.clone();
+            if let Ok(w) = rf_win::watch::watch_dir_changes(&path, std::time::Duration::from_millis(150), move |ch| {
                 // the changed names read from the disk here, on the watcher's own thread (in
                 // order, off the UI thread); None: list the whole folder again
                 let patch = (patchable && !ch.rescan && !ch.names.is_empty())
                     .then(|| ch.names.into_iter().map(|n| rf_win::stat_entry(&dir, &n).map(|e| (n, e))).collect::<Result<Vec<_>, _>>().ok())
                     .flatten();
-                let _ = tx.unbounded_send(patch);
+                let _ = tx_main.unbounded_send(patch);
             })
             .map_err(|e| watch_failed(&path, &e))
-            .ok()
+            {
+                watches.push(w);
+            }
+            if let Some(pub_dir) = companion
+                && let Ok(w) = rf_win::watch::watch_dir_changes(&pub_dir, std::time::Duration::from_millis(150), move |_| {
+                    let _ = tx.unbounded_send(None);
+                })
+            {
+                watches.push(w);
+            }
+            watches
         });
         self.watch_gen += 1;
         let generation = self.watch_gen;
         self._watch_task = Some(cx.spawn(async move |this, cx| {
-            let Some(w) = setup.await else { return };
+            let watches = setup.await;
+            if watches.is_empty() {
+                return;
+            }
             let keep = this
                 .update(cx, |v, _| {
                     if v.watch_gen == generation {
-                        v._watch = Some(w);
+                        v._watch = watches;
                         true
                     } else {
                         false
@@ -3033,7 +3050,7 @@ impl FolderView {
             }
         }
         if soft {
-            self.soft_pending = Some(Vec::new());
+            self.soft_pending = Some((Vec::new(), Vec::new()));
             self.soft_started = Instant::now();
         } else {
             self.nav_anim = None;
@@ -3498,16 +3515,44 @@ impl FolderView {
                                 None => format!("{e:#}"),
                             }),
                     },
-                    None => match ahead {
-                        Some((rx, ahead_cancel)) => crate::launch_prefetch::relay(rx, ahead_cancel, &|| cancel.load(Ordering::Relaxed), &mut |b| {
-                            all.extend(b.iter().cloned());
-                            let _ = tx2.unbounded_send(Msg::Batch(b));
-                        }),
-                        None => rf_win::list_dir(&path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
-                            all.extend(b.iter().cloned());
-                            let _ = tx2.unbounded_send(Msg::Batch(b));
-                        })
-                        .map_err(|e| e.to_string()),
+                    None => match public_desktop_companion(&path) {
+                        Some(public_dir) => {
+                            // Windows File Explorer merges the user's Desktop with Public Desktop (all-users shortcuts).
+                            let mut user_entries = Vec::new();
+                            let r = match ahead {
+                                Some((rx, ahead_cancel)) => crate::launch_prefetch::relay(rx, ahead_cancel, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                                    user_entries.extend(b);
+                                }),
+                                None => rf_win::list_dir(&path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                                    user_entries.extend(b);
+                                })
+                                .map_err(|e| e.to_string()),
+                            };
+                            r.map(|_| {
+                                let mut public_entries = Vec::new();
+                                let _ = rf_win::list_dir(&public_dir, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                                    public_entries.extend(b);
+                                });
+                                let user_arc: Arc<std::path::Path> = Arc::from(path.as_path());
+                                let public_arc: Arc<std::path::Path> = Arc::from(public_dir.as_path());
+                                let (merged, parents) = merge_desktop_entries(user_entries, &user_arc, public_entries, &public_arc);
+                                let n = merged.len();
+                                all.extend(merged.iter().cloned());
+                                let _ = tx2.unbounded_send(Msg::Hits(merged, parents));
+                                n
+                            })
+                        }
+                        None => match ahead {
+                            Some((rx, ahead_cancel)) => crate::launch_prefetch::relay(rx, ahead_cancel, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                                all.extend(b.iter().cloned());
+                                let _ = tx2.unbounded_send(Msg::Batch(b));
+                            }),
+                            None => rf_win::list_dir(&path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                                all.extend(b.iter().cloned());
+                                let _ = tx2.unbounded_send(Msg::Batch(b));
+                            })
+                            .map_err(|e| e.to_string()),
+                        },
                     },
                 };
                 // A network folder refused for want of a sign in (issue 2294 and issue 2587 for an admin share): Windows shows its
@@ -3798,11 +3843,17 @@ impl FolderView {
             match m {
                 Msg::View(v) => view = Some(v),
                 Msg::Batch(b) => {
-                    if let Some(p) = self.soft_pending.as_mut() {
-                        p.extend(b)
+                    if let Some((entries, _)) = self.soft_pending.as_mut() {
+                        entries.extend(b);
                     }
                 }
-                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) => {}
+                Msg::Hits(es, ps) => {
+                    if let Some((entries, parents)) = self.soft_pending.as_mut() {
+                        entries.extend(es);
+                        parents.extend(ps);
+                    }
+                }
+                Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) => {}
                 Msg::Done(Err(e)) if e.contains("bulunamadı") => {
                     // The folder we are showing was deleted/renamed away: step up.
                     self.soft_pending = None;
@@ -3817,8 +3868,8 @@ impl FolderView {
         if !done {
             return;
         }
-        let Some(new_entries) = self.soft_pending.take() else { return };
-        self.swap_in(new_entries, view, None, cx);
+        let Some((new_entries, new_parents)) = self.soft_pending.take() else { return };
+        self.swap_in(new_entries, Some(new_parents), view, None, cx);
     }
 
     /// Changed entries read from the disk (the folder watcher): `found` is each changed name
@@ -3879,12 +3930,12 @@ impl FolderView {
             _ => None,
         };
         self.soft_started = Instant::now();
-        self.swap_in(fresh, None, sorted, cx);
+        self.swap_in(fresh, None, None, sorted, cx);
     }
 
     /// Puts a new listing of the same folder in place, keeping the selection, the cursor and a
     /// rename by name. `sorted`: the new entries' sort order when already known.
-    fn swap_in(&mut self, new_entries: Vec<Entry>, view: Option<View>, sorted: Option<Vec<u32>>, cx: &mut Context<Self>) {
+    fn swap_in(&mut self, new_entries: Vec<Entry>, new_parents: Option<Vec<Arc<std::path::Path>>>, view: Option<View>, sorted: Option<Vec<u32>>, cx: &mut Context<Self>) {
         let (was_selected, applying) = (self.selected.len(), Instant::now());
         let selected_names: HashSet<Arc<str>> =
             self.selected.iter().map(|&i| self.entries[i as usize].name.clone()).collect();
@@ -3898,6 +3949,9 @@ impl FolderView {
             self.sortx_before_swap();
         }
         self.entries = new_entries;
+        if let Some(parents) = new_parents {
+            self.parents = parents;
+        }
         self.entries_gen += 1;
         self.refresh_overlays_soon(cx);
         if let Some(s) = sorted {
@@ -12993,5 +13047,83 @@ mod grid_rename_tests {
         assert_eq!(strip_rename_newlines("hello\nworld"), "helloworld");
         assert_eq!(strip_rename_newlines("a\r\nb\nc\r"), "abc");
         assert_eq!(strip_rename_newlines("plain.txt"), "plain.txt");
+    }
+}
+
+fn norm_dir_key(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    let s = if trimmed.ends_with(':') { s.as_ref() } else { trimmed };
+    s.to_lowercase()
+}
+
+fn same_dir_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    norm_dir_key(a) == norm_dir_key(b)
+}
+
+/// When `path` is the user's Desktop folder, returns the Public Desktop folder (`C:\Users\Public\Desktop`)
+/// if it exists and is distinct, so browsing Desktop shows all-users shortcuts too (matching File Explorer).
+fn public_desktop_companion(path: &std::path::Path) -> Option<PathBuf> {
+    let user = rf_win::known::KnownFolder::Desktop.path()?;
+    if !same_dir_path(path, &user) {
+        return None;
+    }
+    let public = rf_win::known::public_desktop_path()?;
+    if same_dir_path(&user, &public) || !public.is_dir() {
+        return None;
+    }
+    Some(public)
+}
+
+/// Merges User Desktop and Public Desktop listings with case-insensitive deduplication (User Desktop wins),
+/// keeping each entry's actual parent directory so file operations act on the right folder.
+fn merge_desktop_entries(
+    user_entries: Vec<Entry>,
+    user_dir: &Arc<std::path::Path>,
+    public_entries: Vec<Entry>,
+    public_dir: &Arc<std::path::Path>,
+) -> (Vec<Entry>, Vec<Arc<std::path::Path>>) {
+    let mut entries = Vec::with_capacity(user_entries.len() + public_entries.len());
+    let mut parents = Vec::with_capacity(user_entries.len() + public_entries.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(user_entries.len());
+    for e in user_entries {
+        seen.insert(e.name.to_lowercase());
+        entries.push(e);
+        parents.push(user_dir.clone());
+    }
+    for e in public_entries {
+        if seen.insert(e.name.to_lowercase()) {
+            entries.push(e);
+            parents.push(public_dir.clone());
+        }
+    }
+    (entries, parents)
+}
+
+#[cfg(test)]
+mod desktop_merge_tests {
+    use super::{merge_desktop_entries, same_dir_path};
+    use rf_core::{Entry, EntryKind};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    #[test]
+    fn merges_public_desktop_shortcuts_with_user_precedence() {
+        let user_dir: Arc<Path> = Arc::from(Path::new(r"C:\Users\me\Desktop"));
+        let public_dir: Arc<Path> = Arc::from(Path::new(r"C:\Users\Public\Desktop"));
+        let user = vec![
+            Entry::new("Coding Projects.lnk", EntryKind::File, 100, 0, 0, 0),
+            Entry::new("Chrome.lnk", EntryKind::File, 200, 0, 0, 0),
+        ];
+        let public = vec![
+            Entry::new("chrome.lnk", EntryKind::File, 50, 0, 0, 0),
+            Entry::new("Shared App.lnk", EntryKind::File, 300, 0, 0, 0),
+        ];
+        let (entries, parents) = merge_desktop_entries(user, &user_dir, public, &public_dir);
+        let names: Vec<&str> = entries.iter().map(|e| &*e.name).collect();
+        assert_eq!(names, vec!["Coding Projects.lnk", "Chrome.lnk", "Shared App.lnk"]);
+        assert_eq!(entries[1].size, 200, "User Desktop entry wins on duplicate name");
+        assert_eq!(parents, vec![user_dir.clone(), user_dir, public_dir]);
+        assert!(same_dir_path(Path::new(r"C:\Users\me\Desktop\"), Path::new(r"c:\users\me\desktop")));
     }
 }
