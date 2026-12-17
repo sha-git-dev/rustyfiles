@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::tasklist::{Relaunch, Task};
+use crate::tasklist::{BrowserProfile, Relaunch, Task, browser_profile_from_args, browser_profile_from_key, profiles_compatible};
 
 /// How to start an app.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +206,60 @@ pub fn middle_click_action() -> ClickAction {
 /// The publisher id of Microsoft's own Store packages (`Microsoft.WindowsNotepad_8wekyb3d8bbwe`).
 const MICROSOFT_PUBLISHER: &str = "8wekyb3d8bbwe";
 
+/// Browser profile explicitly named by a pin (from its launch arguments and/or its AppUserModelID).
+pub(crate) fn pin_profile(pin: &PinnedApp) -> Option<BrowserProfile> {
+    let from_args = match &pin.launch {
+        Launch::Exe { args, .. } => browser_profile_from_args(args),
+        _ => None,
+    };
+    let from_id = pin.aumid.as_deref().and_then(browser_profile_from_key);
+    match (from_args, from_id) {
+        (Some(a), b) => Some(a.merge_fallback(b)),
+        (None, b) => b,
+    }
+}
+
+/// Browser profile of a running window group (from its windows' relaunch arguments and/or its group key).
+fn group_profile(group: &str, tasks: &[Task]) -> Option<BrowserProfile> {
+    let from_args = tasks.iter().find_map(|t| t.relaunch.as_ref().and_then(|r| browser_profile_from_args(&r.args)));
+    let from_id = browser_profile_from_key(group).or_else(|| tasks.iter().find_map(|t| t.app_id.as_deref().and_then(browser_profile_from_key)));
+    match (from_args, from_id) {
+        (Some(a), b) => Some(a.merge_fallback(b)),
+        (None, b) => b,
+    }
+}
+
+/// Stable identity key for a pinned app that is not running.
+/// Includes browser profile / launch arguments when the pin has no explicit AppUserModelID so two pins
+/// targeting the same browser executable (e.g. Chrome `Default` and `Profile 28`) never share a key.
+fn idle_key(pin: &PinnedApp) -> String {
+    if let Some(aumid) = &pin.aumid {
+        return aumid.clone();
+    }
+    let base = pin.exe.clone().unwrap_or_else(|| pin.name.to_lowercase());
+    if let Launch::Exe { args, .. } = &pin.launch {
+        if let Some(tag) = browser_profile_from_args(args).and_then(|p| p.idle_tag()) {
+            return format!("{base}#profile={tag}");
+        }
+        let trimmed = args.trim();
+        if !trimmed.is_empty() {
+            return format!("{base}#args={}", trimmed.to_lowercase());
+        }
+    }
+    base
+}
+
+/// Whether `pin` is a high-specificity match for `(group, tasks)`: exact AppUserModelID match,
+/// or a matching program where both pin and group explicitly name the same browser profile.
+fn pin_matches_specific(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
+    if let Some(id) = &pin.aumid
+        && id == group
+    {
+        return true;
+    }
+    pin_profile(pin).is_some() && group_profile(group, tasks).is_some() && pin_matches(pin, group, tasks)
+}
+
 pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
     if let Some(id) = &pin.aumid
         && id == group
@@ -242,6 +296,11 @@ pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
         || (looks_packaged(group) && !same_publisher)
         || pin.aumid.as_deref().is_some_and(|id| is_web_app(id) || (looks_packaged(id) && !same_publisher))
     {
+        return false;
+    }
+    // Distinct browser profiles (e.g. Chrome `Default` vs `Profile 28`) share the same executable but are separate identities:
+    // never let one profile's pin steal another profile's windows via the executable fallback.
+    if !profiles_compatible(pin_profile(pin).as_ref(), group_profile(group, tasks).as_ref()) {
         return false;
     }
     if let Some(exe) = &pin.exe {
@@ -295,12 +354,12 @@ pub fn jump_identity(app: &DockApp) -> (Option<String>, Option<PathBuf>) {
 
 /// A name for a running app that has no pin to take it from: the program's file name, else the first window's title.
 pub fn fallback_name(tasks: &[Task]) -> String {
-    let t = tasks.first();
-    if let Some(name) = t.and_then(|t| t.relaunch.as_ref()).and_then(|r| r.name.clone()) {
+    if let Some(name) = tasks.iter().find_map(|t| t.relaunch.as_ref().and_then(|r| r.name.clone())) {
         return name;
     }
+    let t = tasks.first();
     // (the program the window names to be started again before the window's own: "Steam", not "Steamwebhelper")
-    let program = t.and_then(|t| t.relaunch.as_ref().map(|r| &r.program).or(t.exe.as_ref()));
+    let program = tasks.iter().find_map(|t| t.relaunch.as_ref().map(|r| &r.program)).or_else(|| t.and_then(|t| t.exe.as_ref()));
     if let Some(stem) = program.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()) {
         let mut c = stem.chars();
         return match c.next() {
@@ -356,7 +415,10 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize, has_icon: im
         return DockApp { key: group.to_string(), name, pinned: false, launch, icon, active, windows };
     }
     // what the window asks to be started again with comes before its own program (see `tasklist::Relaunch`)
-    let again = first.relaunch.as_ref();
+    let again = tasks
+        .iter()
+        .find_map(|t| t.relaunch.as_ref().filter(|r| r.icon.is_some()))
+        .or_else(|| tasks.iter().find_map(|t| t.relaunch.as_ref()));
     // A browser's installed site whose window names nothing to start (a Chrome app window sets only its AppUserModelID) is known by
     // that id, as a packaged app is: the shell's apps folder has it from the app's Start menu shortcut, with its icon and its start.
     // By its program it was the browser, with the browser's icon, and a pin made from it started the browser.
@@ -428,12 +490,27 @@ fn apps_folder_knows(id: &str) -> bool {
 
 fn merge_with(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: isize, has_icon: impl Fn(&Path) -> bool, knows_id: &dyn Fn(&str) -> bool) -> Vec<DockItem> {
     let mut groups: Vec<Option<(String, Vec<Task>)>> = groups.into_iter().filter(|(_, t)| !t.is_empty()).map(Some).collect();
+    let mut matched: Vec<Option<(String, Vec<Task>)>> = vec![None; pins.len()];
+    // Pass 1: exact AppUserModelID and explicit browser-profile matches claim their groups first so
+    // a generic executable pin earlier in the list cannot steal a more specific pin's windows.
+    for (pi, pin) in pins.iter().enumerate() {
+        if let Some(gi) = groups.iter().position(|g| g.as_ref().is_some_and(|(k, t)| pin_matches_specific(pin, k, t))) {
+            matched[pi] = groups[gi].take();
+        }
+    }
+    // Pass 2: general matches (executable fallback, same-publisher package, etc.).
+    for (pi, pin) in pins.iter().enumerate() {
+        if matched[pi].is_some() {
+            continue;
+        }
+        if let Some(gi) = groups.iter().position(|g| g.as_ref().is_some_and(|(k, t)| pin_matches(pin, k, t))) {
+            matched[pi] = groups[gi].take();
+        }
+    }
     let mut items = Vec::new();
-    for pin in pins {
-        let hit = groups.iter().position(|g| g.as_ref().is_some_and(|(k, t)| pin_matches(pin, k, t)));
+    for (pin, hit) in pins.iter().zip(matched) {
         let (key, windows, active, running_icon) = match hit {
-            Some(i) => {
-                let (k, t) = groups[i].take().unwrap_or_default();
+            Some((k, t)) => {
                 if t.is_empty() {
                     (k, Vec::new(), false, None)
                 } else {
@@ -441,7 +518,7 @@ fn merge_with(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: 
                     (k, app.windows, app.active, Some(app.icon))
                 }
             }
-            None => (pin.aumid.clone().or_else(|| pin.exe.clone()).unwrap_or_else(|| pin.name.to_lowercase()), Vec::new(), false, None),
+            None => (idle_key(pin), Vec::new(), false, None),
         };
         // A pin's own icon still wins when it is a real icon (a shortcut's icon location, a program with resources). Only a file
         // without any icon of its own - the shell then hands out its generic document picture - yields to the running app's icon.
@@ -1138,6 +1215,91 @@ mod tests {
         let items = merge(&[pin("A", Some("a.exe"), None)], vec![], 0);
         use super::super::hover::Slot::*;
         assert_eq!(slots(&items), vec![Icon, Separator, Icon, Icon]);
+    }
+
+    #[test]
+    fn chrome_profiles_keep_their_own_pin_icon_and_name() {
+        const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let default_ico = PathBuf::from(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Google Profile.ico");
+        let work_ico = PathBuf::from(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Profile 28\Google Profile.ico");
+        let extra_ico = PathBuf::from(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Profile 3\Google Profile.ico");
+
+        let pin_default = PinnedApp {
+            name: "Personal - Chrome".into(),
+            aumid: None,
+            exe: Some(CHROME.to_lowercase()),
+            launch: Launch::Exe { path: PathBuf::from(CHROME), args: "--profile-directory=Default".into() },
+            icon: IconSource::Resource { file: default_ico.clone(), index: 0 },
+        };
+        let pin_work = PinnedApp {
+            name: "Work - Chrome".into(),
+            aumid: None,
+            exe: Some(CHROME.to_lowercase()),
+            launch: Launch::Exe { path: PathBuf::from(CHROME), args: r#"--profile-directory="Profile 28""#.into() },
+            icon: IconSource::Resource { file: work_ico.clone(), index: 0 },
+        };
+        let pins = vec![pin_default.clone(), pin_work.clone()];
+
+        let make_win = |hwnd: isize, aumid: Option<&str>, args: &str, name: &str, ico: &PathBuf| {
+            let mut t = task(hwnd, CHROME, aumid);
+            t.relaunch = Some(Relaunch {
+                program: PathBuf::from(CHROME),
+                args: args.into(),
+                name: Some(name.into()),
+                icon: Some((ico.clone(), 0)),
+            });
+            t
+        };
+        let win_default = make_win(10, Some("Chrome"), "--profile-directory=Default", "Personal - Chrome", &default_ico);
+        let win_work = make_win(20, Some("Chrome.UserData.Profile28"), r#"--profile-directory="Profile 28""#, "Work - Chrome", &work_ico);
+        let win_extra = make_win(30, Some("Chrome.UserData.Profile3"), r#"--profile-directory="Profile 3""#, "Guest - Chrome", &extra_ico);
+
+        // 1. Both idle: distinct keys so their icons never collide in the cache.
+        let idle = merge_with(&pins, vec![], 0, |_| true, &|_| true);
+        let a = apps(&idle);
+        assert_eq!(a.len(), 2);
+        assert_ne!(a[0].key, a[1].key, "two idle browser profiles must have distinct keys");
+        assert_eq!(a[0].icon, IconSource::Resource { file: default_ico.clone(), index: 0 });
+        assert_eq!(a[1].icon, IconSource::Resource { file: work_ico.clone(), index: 0 });
+
+        // 2. Only Profile 28 is open: Pin 1 (Default) must NOT steal it!
+        let only_work = merge_with(&pins, vec![group(vec![win_work.clone()])], 20, |_| true, &|_| true);
+        let a = apps(&only_work);
+        assert_eq!(a.len(), 2);
+        assert!(a[0].windows.is_empty(), "Default pin stays idle");
+        assert_eq!(a[1].windows, vec![20], "Profile 28 pin claims Profile 28 window");
+        assert_eq!(a[1].name, "Work - Chrome");
+        assert_eq!(a[1].icon, IconSource::Resource { file: work_ico.clone(), index: 0 });
+
+        // 3. Both open, with Profile 28 appearing first in group order: each still matches its own pin.
+        let both = merge_with(&pins, vec![group(vec![win_work.clone()]), group(vec![win_default.clone()])], 20, |_| true, &|_| true);
+        let a = apps(&both);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].windows, vec![10]);
+        assert_eq!(a[1].windows, vec![20]);
+
+        // 4. Profile 28 window without RelaunchCommand (only AUMID set): still matches Profile 28 pin, not Default.
+        let work_aumid_only = task(21, CHROME, Some("Chrome.UserData.Profile28"));
+        let aumid_only = merge_with(&pins, vec![group(vec![work_aumid_only])], 0, |_| true, &|_| true);
+        let a = apps(&aumid_only);
+        assert!(a[0].windows.is_empty());
+        assert_eq!(a[1].windows, vec![21]);
+
+        // 5. Third unpinned profile: neither pin steals it; it appears with its own name and icon.
+        let with_extra = merge_with(&pins, vec![group(vec![win_extra])], 30, |_| true, &|_| true);
+        let a = apps(&with_extra);
+        assert_eq!(a.len(), 3);
+        assert!(a[0].windows.is_empty() && a[1].windows.is_empty());
+        assert_eq!(a[2].name, "Guest - Chrome");
+        assert_eq!(a[2].icon, IconSource::Resource { file: extra_ico, index: 0 });
+
+        // 6. A generic Chrome pin (no --profile-directory) matches Default, not Profile 28.
+        let generic = pin("Chrome", Some(CHROME), Some("Chrome"));
+        let gen_res = merge_with(&[generic], vec![group(vec![win_work]), group(vec![win_default])], 0, |_| true, &|_| true);
+        let a = apps(&gen_res);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].windows, vec![10], "generic Chrome pin takes Default");
+        assert_eq!(a[1].windows, vec![20], "Profile 28 stays its own icon");
     }
 
     #[test]

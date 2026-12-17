@@ -489,7 +489,13 @@ impl MiddleIsland {
     /// Lets go of the icons of apps that are not in the dock any more once there are many (a long session sees many apps come and go):
     /// the sets are given back to the toolkit, the states forgotten. The icons of the items now in the dock are never touched.
     fn prune_icons(&mut self, cx: &mut Context<Self>) {
-        let live: std::collections::HashSet<String> = self.icon_srcs.iter().flatten().map(|(k, _)| k.clone()).collect();
+        let live: std::collections::HashSet<String> = self
+            .icon_srcs
+            .iter()
+            .flatten()
+            .map(|(k, _)| k.clone())
+            .chain(self.left_pins.iter().map(|(_, k, _)| k.clone()))
+            .collect();
         let dropped = self.levels.prune(&live, icon_levels::LIMIT);
         if !dropped.is_empty() {
             self.icons.retain(|k| live.contains(k));
@@ -1076,7 +1082,7 @@ impl MiddleIsland {
             .into_iter()
             .filter_map(|a| {
                 let srcs = item_icons(&DockItem::App(a.clone()))?;
-                let key = plan::icon_key(srcs.first()?);
+                let key = app_icon_cache_key(&a);
                 Some((a, key, srcs))
             })
             .collect();
@@ -1354,11 +1360,21 @@ fn item_icons(item: &DockItem) -> Option<Vec<IconSource>> {
 /// - and a key per app keeps one applet's picture out of another's. (Before, the key was the first source, which the loader could
 /// then leave for a window's icon: every mini program, and every page of the same engine, shared one cached picture.) A place's key
 /// is that of its first source.
+/// Cache key for an app's icon: includes the icon source key for pinned apps so two pins sharing an executable
+/// (e.g. Chrome profiles) never share a cached bitmap on either the middle island or the left island.
+fn app_icon_cache_key(a: &rf_win::dock::DockApp) -> String {
+    if a.pinned {
+        format!("app:{}|{}", a.key, plan::icon_key(&a.icon))
+    } else {
+        format!("app:{}", a.key)
+    }
+}
+
 fn icon_sources(items: &[DockItem]) -> Vec<Option<(String, Vec<IconSource>)>> {
     items
         .iter()
         .map(|i| match i {
-            DockItem::App(a) => Some((format!("app:{}", a.key), a.icon_chain())),
+            DockItem::App(a) => Some((app_icon_cache_key(a), a.icon_chain())),
             _ => item_icons(i).and_then(|srcs| srcs.first().map(|first| (plan::icon_key(first), srcs.clone()))),
         })
         .collect()
@@ -2309,6 +2325,24 @@ mod tests {
         // the same app with its windows in another order keeps its key: a cached picture is not asked for again
         let reordered = model::merge(&[], vec![("tencent.wmpf.wxa_1".to_string(), vec![task(2, "tencent.wmpf.wxa_1"), task(1, "tencent.wmpf.wxa_1")])], 0);
         assert_eq!(keys(&reordered)[0].0, got[0].0);
+
+        // two pinned Chrome profiles with distinct profile icons always receive distinct cache keys
+        let chrome = PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        let pin = |name: &str, args: &str, ico: &str| rf_win::dock::PinnedApp {
+            name: name.into(),
+            aumid: None,
+            exe: Some(chrome.to_string_lossy().to_lowercase()),
+            launch: rf_win::dock::Launch::Exe { path: chrome.clone(), args: args.into() },
+            icon: IconSource::Resource { file: PathBuf::from(ico), index: 0 },
+        };
+        let chrome_pins = vec![
+            pin("Default - Chrome", "--profile-directory=Default", r"C:\u\Default\Google Profile.ico"),
+            pin("Work - Chrome", r#"--profile-directory="Profile 28""#, r"C:\u\Profile 28\Google Profile.ico"),
+        ];
+        let chrome_items = model::merge(&chrome_pins, vec![], 0);
+        let chrome_keys = keys(&chrome_items);
+        assert_eq!(chrome_keys.len(), 2);
+        assert_ne!(chrome_keys[0].0, chrome_keys[1].0, "two Chrome profiles must never collide in the icon cache");
     }
 
     /// Win+1 .. Win+9 count the apps only, as Windows' taskbar counts its buttons.

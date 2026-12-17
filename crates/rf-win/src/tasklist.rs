@@ -75,14 +75,221 @@ pub fn relaunch_of(command: &str, name: Option<String>) -> Option<Relaunch> {
     Some(Relaunch { program: PathBuf::from(program), args, name, icon: None })
 }
 
+/// Browser profile identity parsed from a command line (`--profile-directory`, `--user-data-dir`, Firefox `-P`/`--profile`)
+/// or from a Chromium/synthetic group AppUserModelID (`Chrome.UserData.Profile28`, `chrome#profile=profile28`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserProfile {
+    /// Normalized profile name (alphanumeric lower case, e.g. `"default"`, `"profile28"`).
+    pub profile: Option<String>,
+    /// Normalized `--user-data-dir` path (lower case, backslashes, no trailing backslash).
+    pub user_data_dir: Option<String>,
+}
+
+impl BrowserProfile {
+    /// Canonical tag used in synthetic group / idle pin keys. `None` for the plain Default profile in the default data dir,
+    /// so Default browser windows stay under their standard group key (e.g. `"chrome"`).
+    pub fn group_tag(&self) -> Option<String> {
+        match (&self.user_data_dir, &self.profile) {
+            (None, None) => None,
+            (None, Some(p)) if p == "default" => None,
+            (None, Some(p)) => Some(p.clone()),
+            (Some(dir), Some(p)) => Some(format!("{dir}|{p}")),
+            (Some(dir), None) => Some(format!("dir:{dir}")),
+        }
+    }
+
+    /// Canonical tag including `"default"` (used to give distinct idle keys to explicit Default vs other profile pins).
+    pub fn idle_tag(&self) -> Option<String> {
+        match (&self.user_data_dir, &self.profile) {
+            (None, None) => None,
+            (None, Some(p)) => Some(p.clone()),
+            (Some(dir), Some(p)) => Some(format!("{dir}|{p}")),
+            (Some(dir), None) => Some(format!("dir:{dir}")),
+        }
+    }
+
+    /// Merges fallback profile information from a second source (filling only missing fields).
+    pub fn merge_fallback(mut self, other: Option<BrowserProfile>) -> BrowserProfile {
+        if let Some(o) = other {
+            if self.profile.is_none() {
+                self.profile = o.profile;
+            }
+            if self.user_data_dir.is_none() {
+                self.user_data_dir = o.user_data_dir;
+            }
+        }
+        self
+    }
+}
+
+/// Normalizes a browser profile directory or name the way Chromium builds its `.UserData.<Profile>` AUMID suffix:
+/// lower-case alphanumeric characters only (`"Profile 28"` -> `"profile28"`, `"Default"` -> `"default"`).
+pub fn compact_profile_name(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn normalize_user_data_dir(raw: &str) -> String {
+    raw.trim().trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// Splits a Windows-style argument string into tokens, removing surrounding/embedded double quotes
+/// (`--profile-directory="Profile 28"` becomes `--profile-directory=Profile 28`).
+fn split_command_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut saw_token = false;
+    for ch in args.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            saw_token = true;
+        } else if ch.is_whitespace() && !in_quotes {
+            if saw_token {
+                out.push(std::mem::take(&mut cur));
+                saw_token = false;
+            }
+        } else {
+            cur.push(ch);
+            saw_token = true;
+        }
+    }
+    if saw_token {
+        out.push(cur);
+    }
+    out
+}
+
+/// Extracts Chromium (`--profile-directory`, `--user-data-dir`) or Firefox (`-P`, `-profile`, `--profile`) profile
+/// arguments from a command-line argument string.
+pub fn browser_profile_from_args(args: &str) -> Option<BrowserProfile> {
+    if args.trim().is_empty() {
+        return None;
+    }
+    let tokens = split_command_args(args);
+    let mut profile: Option<String> = None;
+    let mut user_data_dir: Option<String> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        let lower = tok.to_ascii_lowercase();
+        if let Some(val) = lower.strip_prefix("--profile-directory=") {
+            let p = compact_profile_name(&tok[tok.len() - val.len()..]);
+            if !p.is_empty() {
+                profile = Some(p);
+            }
+        } else if lower == "--profile-directory" {
+            if let Some(next) = tokens.get(i + 1) {
+                let p = compact_profile_name(next);
+                if !p.is_empty() {
+                    profile = Some(p);
+                }
+                i += 1;
+            }
+        } else if let Some(val) = lower.strip_prefix("--user-data-dir=") {
+            let d = normalize_user_data_dir(&tok[tok.len() - val.len()..]);
+            if !d.is_empty() {
+                user_data_dir = Some(d);
+            }
+        } else if lower == "--user-data-dir" {
+            if let Some(next) = tokens.get(i + 1) {
+                let d = normalize_user_data_dir(next);
+                if !d.is_empty() {
+                    user_data_dir = Some(d);
+                }
+                i += 1;
+            }
+        } else if let Some(val) = lower.strip_prefix("--profile=").or_else(|| lower.strip_prefix("-profile=")) {
+            let p = compact_profile_name(&tok[tok.len() - val.len()..]);
+            if !p.is_empty() {
+                profile = Some(p);
+            }
+        } else if matches!(lower.as_str(), "-p" | "-profile" | "--profile") {
+            if let Some(next) = tokens.get(i + 1).filter(|s| !s.starts_with('-')) {
+                let p = compact_profile_name(next);
+                if !p.is_empty() {
+                    profile = Some(p);
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    (profile.is_some() || user_data_dir.is_some()).then_some(BrowserProfile { profile, user_data_dir })
+}
+
+/// Extracts the normalized profile suffix from a Chromium profile AppUserModelID (`Chrome.UserData.Profile28` -> `Some("profile28")`).
+pub fn aumid_profile_suffix(aumid: &str) -> Option<String> {
+    let lower = aumid.trim().to_ascii_lowercase();
+    let (_, after) = lower.split_once(".userdata.")?;
+    let seg = after.split(['#', ' ', '\t']).next().unwrap_or("");
+    let compact = compact_profile_name(seg);
+    (!compact.is_empty()).then_some(compact)
+}
+
+/// Extracts a [`BrowserProfile`] from a group key or AppUserModelID (handling both Chromium `.UserData.<Profile>` AUMIDs
+/// and our synthetic `#profile=<tag>` keys).
+pub fn browser_profile_from_key(key: &str) -> Option<BrowserProfile> {
+    let lower = key.trim().to_lowercase();
+    if let Some((_, tag)) = lower.split_once("#profile=") {
+        if let Some(dir) = tag.strip_prefix("dir:") {
+            let d = normalize_user_data_dir(dir);
+            return (!d.is_empty()).then_some(BrowserProfile { profile: None, user_data_dir: Some(d) });
+        }
+        if let Some((dir, prof)) = tag.split_once('|') {
+            let d = normalize_user_data_dir(dir);
+            let p = compact_profile_name(prof);
+            return (!d.is_empty() || !p.is_empty()).then_some(BrowserProfile {
+                profile: (!p.is_empty()).then_some(p),
+                user_data_dir: (!d.is_empty()).then_some(d),
+            });
+        }
+        let p = compact_profile_name(tag);
+        return (!p.is_empty()).then_some(BrowserProfile { profile: Some(p), user_data_dir: None });
+    }
+    aumid_profile_suffix(&lower).map(|p| BrowserProfile { profile: Some(p), user_data_dir: None })
+}
+
+/// Whether a pin's browser profile is compatible with a running group's (or app's) browser profile.
+/// Two different profiles (e.g. `Default` vs `Profile 28`) never match each other, and a non-Default profile
+/// never falls back to a generic pin or window with no profile.
+pub fn profiles_compatible(a: Option<&BrowserProfile>, b: Option<&BrowserProfile>) -> bool {
+    let a_dir = a.and_then(|p| p.user_data_dir.as_deref());
+    let b_dir = b.and_then(|p| p.user_data_dir.as_deref());
+    if a_dir != b_dir {
+        return false;
+    }
+    let a_prof = a.and_then(|p| p.profile.as_deref());
+    let b_prof = b.and_then(|p| p.profile.as_deref());
+    match (a_prof, b_prof) {
+        (Some(x), Some(y)) => x == y,
+        (Some(x), None) => x == "default",
+        (None, Some(y)) => y == "default",
+        (None, None) => true,
+    }
+}
+
 impl Task {
     /// What Explorer groups by: the app id, else the program path (case-insensitive).
+    /// When a window names a non-Default browser profile in its relaunch command that is not already reflected
+    /// in its app id (for instance a Chromium profile window that inherited the plain `"Chrome"` process id),
+    /// the profile tag is appended so distinct profiles never collapse into one dock button.
     pub fn group(&self) -> String {
-        match (&self.app_id, &self.exe) {
+        let base = match (&self.app_id, &self.exe) {
             (Some(id), _) => id.to_lowercase(),
             (None, Some(exe)) => exe.to_string_lossy().to_lowercase(),
             (None, None) => format!("pid:{}", self.pid),
+        };
+        if let Some(prof) = self.relaunch.as_ref().and_then(|r| browser_profile_from_args(&r.args))
+            && let Some(tag) = prof.group_tag()
+        {
+            let reflected = prof.user_data_dir.is_none()
+                && prof.profile.as_deref().is_some()
+                && aumid_profile_suffix(&base).as_deref() == prof.profile.as_deref();
+            if !reflected {
+                return format!("{base}#profile={tag}");
+            }
         }
+        base
     }
 }
 
@@ -607,5 +814,39 @@ mod known_tests {
         // 3 was seen before and is still a task; 4 is gone; 2 is listed already
         let out = with_known(listed, &[2, 3, 4], |h| (h != 4).then(|| task(h)));
         assert_eq!(out.iter().map(|t| t.hwnd).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn browser_profiles_are_parsed_and_kept_in_distinct_groups() {
+        use super::{aumid_profile_suffix, browser_profile_from_args, browser_profile_from_key, profiles_compatible};
+        let def = browser_profile_from_args("--profile-directory=Default").unwrap();
+        let p28 = browser_profile_from_args(r#"--profile-directory="Profile 28""#).unwrap();
+        assert_eq!(def.profile.as_deref(), Some("default"));
+        assert_eq!(p28.profile.as_deref(), Some("profile28"));
+        assert_eq!(aumid_profile_suffix("Chrome.UserData.Profile28").as_deref(), Some("profile28"));
+        assert_eq!(aumid_profile_suffix("Chrome"), None);
+        assert!(profiles_compatible(Some(&def), None));
+        assert!(!profiles_compatible(Some(&p28), None));
+        assert!(!profiles_compatible(Some(&def), Some(&p28)));
+        assert!(profiles_compatible(Some(&p28), browser_profile_from_key("chrome.userdata.profile28").as_ref()));
+
+        // Default profile keeps its plain AUMID; Profile 28 with its own AUMID keeps its clean AUMID;
+        // Profile 28 that only inherited plain "Chrome" gets a distinct group key instead of merging with Default.
+        let mut w_def = task(1);
+        w_def.app_id = Some("Chrome".into());
+        w_def.relaunch = relaunch_of(r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default"#, None);
+        assert_eq!(w_def.group(), "chrome");
+
+        let mut w_p28 = task(2);
+        w_p28.app_id = Some("Chrome.UserData.Profile28".into());
+        w_p28.relaunch = relaunch_of(r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 28""#, None);
+        assert_eq!(w_p28.group(), "chrome.userdata.profile28");
+
+        let mut w_p28_plain = task(3);
+        w_p28_plain.app_id = Some("Chrome".into());
+        w_p28_plain.relaunch = w_p28.relaunch.clone();
+        assert_eq!(w_p28_plain.group(), "chrome#profile=profile28");
+        assert_ne!(w_p28_plain.group(), w_def.group());
+        assert_eq!(browser_profile_from_key(&w_p28_plain.group()).as_ref().and_then(|p| p.profile.as_deref()), Some("profile28"));
     }
 }

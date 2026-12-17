@@ -18,7 +18,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{DockApp, IconSource, Launch, PinnedApp, looks_packaged};
+use super::model::{DockApp, IconSource, Launch, PinnedApp};
+use crate::tasklist::{BrowserProfile, browser_profile_from_args, browser_profile_from_key, profiles_compatible};
 
 /// The file's name in the config folder.
 pub const FILE: &str = "dock-pins.json";
@@ -104,6 +105,42 @@ impl OwnPin {
             LaunchRec::Packaged { .. } => None,
         })
     }
+
+    /// Browser profile explicitly named by this pin (from launch arguments and/or AUMID).
+    fn profile(&self) -> Option<BrowserProfile> {
+        let from_args = match &self.launch {
+            LaunchRec::Exe { args, .. } => browser_profile_from_args(args),
+            _ => None,
+        };
+        let from_id = self.aumid.as_deref().and_then(browser_profile_from_key);
+        match (from_args, from_id) {
+            (Some(a), b) => Some(a.merge_fallback(b)),
+            (None, b) => b,
+        }
+    }
+}
+
+/// Browser profile of a dock app (from its launch arguments and/or group key).
+fn app_profile(app: &DockApp) -> Option<BrowserProfile> {
+    let from_args = match &app.launch {
+        Some(Launch::Exe { args, .. }) => browser_profile_from_args(args),
+        _ => None,
+    };
+    let from_id = browser_profile_from_key(&app.key);
+    match (from_args, from_id) {
+        (Some(a), b) => Some(a.merge_fallback(b)),
+        (None, b) => b,
+    }
+}
+
+/// Returns `Some(lower_key)` when `key` is an explicit Windows AppUserModelID (such as a packaged id or
+/// Chromium profile id `chrome.userdata.profile28`), and `None` for file paths, `pid:` keys, or synthetic `#profile=` keys.
+fn explicit_aumid(key: &str) -> Option<String> {
+    let k = key.trim().to_lowercase();
+    if k.is_empty() || k.starts_with("pid:") || k.contains(['\\', '/', ':', '#']) {
+        return None;
+    }
+    Some(k)
 }
 
 /// The pin for a dock app that is not pinned yet. `None` when the app cannot be started again (no known way to start it): a pin that
@@ -112,7 +149,7 @@ pub fn pin_from_app(app: &DockApp) -> Option<OwnPin> {
     let launch = app.launch.as_ref()?;
     let (launch_rec, exe, aumid) = match launch {
         Launch::Link(path) => (LaunchRec::Link { path: path.clone() }, None, None),
-        Launch::Exe { path, args } => (LaunchRec::Exe { path: path.clone(), args: args.clone() }, Some(path.to_string_lossy().to_lowercase()), looks_packaged(&app.key).then(|| app.key.to_lowercase())),
+        Launch::Exe { path, args } => (LaunchRec::Exe { path: path.clone(), args: args.clone() }, Some(path.to_string_lossy().to_lowercase()), explicit_aumid(&app.key)),
         Launch::Packaged(id) => (LaunchRec::Packaged { id: id.clone() }, None, Some(id.to_lowercase())),
     };
     // the icon: the app's own; a running window's own icon cannot be kept, so the program's (or the package's) is used
@@ -176,26 +213,35 @@ impl PinFile {
     }
 
     /// The index of the pin that stands for this dock app, if any. A running pinned app's key is its window's identity, which may differ
-    /// from the pin's, so the match goes from the surest to the weakest: the pin's AppUserModelID is the app's key; the pin's program is
-    /// the key; the pin starts the very program the app does; the same name (only for an app the dock shows as pinned).
+    /// from the pin's, so the match goes from the surest to the weakest: the pin's AppUserModelID is the app's key; matching program +
+    /// explicit browser profile; the pin's program is the key; the pin starts the very program the app does; the same name (only for an
+    /// app the dock shows as pinned). Distinct browser profiles (e.g. Chrome `Default` vs `Profile 28`) never match each other.
     pub fn find(&self, app: &DockApp) -> Option<usize> {
         let key = app.key.to_lowercase();
+        let app_prof = app_profile(app);
+        let compat = |p: &OwnPin| profiles_compatible(p.profile().as_ref(), app_prof.as_ref());
         let same = |f: &dyn Fn(&OwnPin) -> bool| self.pins.iter().position(f);
+        let theirs = match &app.launch {
+            Some(Launch::Exe { path, .. }) | Some(Launch::Link(path)) => Some(path.to_string_lossy().to_lowercase()),
+            _ => None,
+        };
         same(&|p| p.aumid.as_deref() == Some(key.as_str()))
-            .or_else(|| same(&|p| p.exe.as_deref() == Some(key.as_str())))
             .or_else(|| {
-                let theirs = match &app.launch {
-                    Some(Launch::Exe { path, .. }) | Some(Launch::Link(path)) => Some(path.to_string_lossy().to_lowercase()),
-                    _ => None,
-                }?;
-                same(&|p| p.program().as_deref() == Some(theirs.as_str()))
+                let theirs = theirs.as_deref()?;
+                app_prof.as_ref()?;
+                same(&|p| p.program().as_deref() == Some(theirs) && p.profile().is_some() && compat(p))
+            })
+            .or_else(|| same(&|p| p.exe.as_deref() == Some(key.as_str()) && compat(p)))
+            .or_else(|| {
+                let theirs = theirs.as_deref()?;
+                same(&|p| p.program().as_deref() == Some(theirs) && compat(p))
             })
             .or_else(|| {
                 // The name is the weakest evidence: a different program with the same name (a second build of the same app, a copy)
                 // must not count as pinned. It is used only for an app the dock itself already shows as pinned (the dock matched it
                 // to a pin by rules this file cannot see, such as "any of its windows' programs"), to find which pin that was.
                 let name = app.name.trim().to_lowercase();
-                (app.pinned && !name.is_empty()).then(|| same(&|p| p.name.trim().to_lowercase() == name)).flatten()
+                (app.pinned && !name.is_empty()).then(|| same(&|p| p.name.trim().to_lowercase() == name && compat(p))).flatten()
             })
     }
 
@@ -241,13 +287,20 @@ impl PinFile {
     /// Pins a custom launcher entry (such as This PC, a folder, or a desktop shortcut) at the end of the list.
     /// Returns `false` if an equivalent pin is already present.
     pub fn pin_custom(&mut self, pin: OwnPin) -> bool {
+        let pin_prof = pin.profile();
         let same = self.pins.iter().any(|p| {
             (pin.aumid.is_some() && p.aumid == pin.aumid)
-                || (pin.exe.is_some() && p.exe == pin.exe)
+                || (pin.exe.is_some()
+                    && p.exe == pin.exe
+                    && profiles_compatible(p.profile().as_ref(), pin_prof.as_ref())
+                    && match (&p.launch, &pin.launch) {
+                        (LaunchRec::Exe { args: aa, .. }, LaunchRec::Exe { args: ab, .. }) if !aa.trim().is_empty() || !ab.trim().is_empty() => aa.trim().eq_ignore_ascii_case(ab.trim()),
+                        _ => true,
+                    })
                 || match (&p.launch, &pin.launch) {
                     (LaunchRec::Link { path: a }, LaunchRec::Link { path: b }) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
                     (LaunchRec::Exe { path: pa, args: aa }, LaunchRec::Exe { path: pb, args: ab }) => {
-                        pa.to_string_lossy().eq_ignore_ascii_case(&pb.to_string_lossy()) && aa == ab
+                        pa.to_string_lossy().eq_ignore_ascii_case(&pb.to_string_lossy()) && aa.trim().eq_ignore_ascii_case(ab.trim())
                     }
                     (LaunchRec::Packaged { id: a }, LaunchRec::Packaged { id: b }) => a.eq_ignore_ascii_case(b),
                     _ => false,
@@ -911,6 +964,45 @@ mod tests {
         assert!(empty_read_is_believable(true, 0), "a folder with no pins in it, or none at all");
         assert!(!empty_read_is_believable(false, 0), "the folder could not be listed: not 'no pins'");
         assert!(!empty_read_is_believable(true, 2), "shortcuts were there and could not be read");
+    }
+
+    #[test]
+    fn multiple_chrome_profiles_can_be_pinned_found_and_unpinned_independently() {
+        let chrome = PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        let default_app = DockApp {
+            key: "chrome".into(),
+            name: "Personal - Chrome".into(),
+            pinned: false,
+            launch: Some(Launch::Exe { path: chrome.clone(), args: "--profile-directory=Default".into() }),
+            icon: IconSource::Resource { file: PathBuf::from(r"C:\u\Default\Google Profile.ico"), index: 0 },
+            windows: vec![1],
+            active: false,
+        };
+        let work_app = DockApp {
+            key: "chrome.userdata.profile28".into(),
+            name: "Work - Chrome".into(),
+            pinned: false,
+            launch: Some(Launch::Exe { path: chrome.clone(), args: r#"--profile-directory="Profile 28""#.into() }),
+            icon: IconSource::Resource { file: PathBuf::from(r"C:\u\Profile 28\Google Profile.ico"), index: 0 },
+            windows: vec![2],
+            active: false,
+        };
+
+        let mut f = PinFile { seeded: true, ..PinFile::default() };
+        assert!(f.pin(&default_app));
+        assert!(f.pin(&work_app), "a second Chrome profile must not be blocked by the first");
+        assert_eq!(f.pins.len(), 2);
+        assert_eq!(f.pins[0].aumid.as_deref(), Some("chrome"));
+        assert_eq!(f.pins[1].aumid.as_deref(), Some("chrome.userdata.profile28"));
+
+        // Even for legacy pins saved with aumid: None, find and unpin target the exact profile.
+        f.pins[0].aumid = None;
+        f.pins[1].aumid = None;
+        assert_eq!(f.find(&default_app), Some(0));
+        assert_eq!(f.find(&work_app), Some(1));
+        assert!(f.unpin(&work_app));
+        assert_eq!(f.pins.len(), 1);
+        assert_eq!(f.pins[0].name, "Personal - Chrome", "unpinning Profile 28 leaves Default intact");
     }
 
     #[test]
