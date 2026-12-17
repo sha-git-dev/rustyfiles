@@ -145,6 +145,36 @@ fn pin_places(items: &[DockItem], pins: &[PinnedApp]) -> Vec<usize> {
     places
 }
 
+/// The place in `pins` of each idle pinned launcher shown on the left island (`Settings::dock_pins_left`), in order.
+pub fn left_pin_places(left: &[rf_win::dock::DockApp], pins: &[PinnedApp]) -> Vec<usize> {
+    let mut shown = left.iter().peekable();
+    let mut places = Vec::new();
+    for (ix, pin) in pins.iter().enumerate() {
+        if shown.peek().is_some_and(|a| a.name == pin.name && a.launch.as_ref() == Some(&pin.launch)) {
+            shown.next();
+            places.push(ix);
+        }
+    }
+    places
+}
+
+/// Applies a left-island launcher reorder (`from` -> `to` in `left`'s indices) to `pins`,
+/// returning the full positional `Placed` order for the pin file when the pin list changed.
+pub fn apply_left_move(from: usize, to: usize, left: &[rf_win::dock::DockApp], pins: &mut Vec<PinnedApp>) -> Option<Vec<Placed>> {
+    if from == to {
+        return None;
+    }
+    let places = left_pin_places(left, pins);
+    let (&from_pin, &to_pin) = (places.get(from)?, places.get(to)?);
+    if from_pin == to_pin || from_pin >= pins.len() || to_pin >= pins.len() {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..pins.len()).collect();
+    move_item(&mut order, from_pin, to_pin);
+    move_item(pins, from_pin, to_pin);
+    Some(order.into_iter().map(Placed::Existing).collect())
+}
+
 /// A drop told in the island's places, told in the pin list's (see [`pin_places`]); the same drop when the island shows every pin.
 fn in_pin_list(landing: Landing, items: &[DockItem], pins: &[PinnedApp]) -> Landing {
     let places = pin_places(items, pins);
@@ -986,6 +1016,47 @@ mod tests {
             x -= 0.25;
         }
         assert_eq!(last, 0);
+    }
+
+    #[test]
+    fn left_island_launchers_can_be_reordered_with_running_pins_between_them() {
+        // pins: a (idle), b (running), c (idle), d (idle). Left island shows [a, c, d].
+        let pins = vec![pin_of("a"), pin_of("b"), pin_of("c"), pin_of("d")];
+        let idle_of = |pins: &[rf_win::dock::PinnedApp]| -> Vec<rf_win::dock::DockApp> {
+            rf_win::dock::model::merge(pins, vec![running("b", 2)], 0)
+                .into_iter()
+                .filter_map(|i| match i {
+                    DockItem::App(a) if a.pinned && !a.running() => Some(a),
+                    _ => None,
+                })
+                .collect()
+        };
+        let left = idle_of(&pins);
+        assert_eq!(left.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["a", "c", "d"]);
+        assert_eq!(left_pin_places(&left, &pins), vec![0, 2, 3]);
+
+        // Move d (left 2 -> pin 3) before a (left 0 -> pin 0)
+        let mut moved = pins.clone();
+        let placed_order = apply_left_move(2, 0, &left, &mut moved).unwrap();
+        assert_eq!(moved.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["d", "a", "b", "c"]);
+        assert_eq!(idle_of(&moved).iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["d", "a", "c"]);
+
+        // Persists through PinFile::apply_order
+        let mut f = rf_win::dock::ownpins::PinFile::default();
+        f.seed(&pins);
+        let before: Vec<String> = pins.iter().map(|p| p.name.clone()).collect();
+        assert!(f.apply_order(&placed_order, &before, |_| true));
+        assert_eq!(f.pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["d", "a", "b", "c"]);
+
+        // Move a (left 0 -> pin 0) after c (left 1 -> pin 2)
+        let mut moved2 = pins.clone();
+        assert!(apply_left_move(0, 1, &left, &mut moved2).is_some());
+        assert_eq!(idle_of(&moved2).iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["c", "a", "d"]);
+
+        // Dropping in the same slot changes nothing
+        let mut same = pins.clone();
+        assert!(apply_left_move(1, 1, &left, &mut same).is_none());
+        assert_eq!(same, pins);
     }
 
     #[test]

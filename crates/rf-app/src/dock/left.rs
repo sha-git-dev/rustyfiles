@@ -21,6 +21,7 @@ use rf_win::weather_location::LocatedWeather;
 use super::backdrop::IslandGlass;
 use super::host::{Kind, MonId};
 use super::plan::{self, WeatherPicture};
+use super::reorder;
 use super::start_button::{self, StartButton};
 use super::weather_text;
 use crate::t;
@@ -48,6 +49,18 @@ pub struct LeftIsland {
     /// How many launchers stand at the island's right end: the pinned apps that are not running, with `Settings::dock_pins_left` (the
     /// home dock's middle island holds them and tells this one, `MiddleIsland::set_left_pins`).
     pins_n: usize,
+    /// The left-island launcher a press began on, and the pointer's coordinate along the row (glass-relative dock units).
+    pin_press_at: Option<(usize, f32)>,
+    /// The launcher drag in progress (`reorder.rs`).
+    pin_drag: Option<reorder::Drag>,
+    /// Slides after a drop or cancellation: per-slot slide, end time (ms), and duration (ms).
+    pin_settle: Option<(Vec<reorder::Slide>, u64, u32)>,
+    /// The release that ended a drag must not launch the app under the pointer.
+    pin_swallow_click: bool,
+    /// A right press that cancelled a launcher drag must not open a context menu.
+    pin_right: reorder::RightGuard,
+    /// Watches Escape and lost mouse releases while a launcher is being dragged.
+    pin_drag_watch: Option<Task<()>>,
     custom_icon_key: (String, u32),
     custom_icon_gen: u64,
     custom_icon: Option<Arc<RenderImage>>,
@@ -58,9 +71,19 @@ const PIN: f32 = plan::BUTTON;
 const PIN_GAP: f32 = 4.0;
 const PIN_START_GAP: f32 = plan::WEATHER_GAP;
 
+/// Length of `n` launchers without the leading gap (dock units).
+fn pins_row_len(n: usize) -> f32 {
+    if n == 0 { 0.0 } else { n as f32 * PIN + (n - 1) as f32 * PIN_GAP }
+}
+
+/// Slots `(offset, size)` in glass-relative dock units for `n` launchers starting at `origin`.
+fn pin_slots_from(origin: f32, n: usize) -> Vec<(f32, f32)> {
+    (0..n).map(|i| (origin + i as f32 * (PIN + PIN_GAP), PIN)).collect()
+}
+
 /// What `n` launchers add to the island's width.
 pub(super) fn pins_extra(n: usize) -> f32 {
-    if n == 0 { 0.0 } else { PIN_START_GAP + n as f32 * PIN + (n - 1) as f32 * PIN_GAP }
+    if n == 0 { 0.0 } else { PIN_START_GAP + pins_row_len(n) }
 }
 
 impl LeftIsland {
@@ -78,6 +101,12 @@ impl LeftIsland {
             button: StartButton::new(),
             t0: Instant::now(),
             pins_n: 0,
+            pin_press_at: None,
+            pin_drag: None,
+            pin_settle: None,
+            pin_swallow_click: false,
+            pin_right: reorder::RightGuard::default(),
+            pin_drag_watch: None,
             custom_icon_key: (String::new(), 0),
             custom_icon_gen: 0,
             custom_icon: None,
@@ -110,9 +139,151 @@ impl LeftIsland {
     pub fn pins_changed(&mut self, n: usize, cx: &mut Context<Self>) {
         if self.pins_n != n {
             self.pins_n = n;
+            self.pin_press_at = None;
+            self.pin_drag = None;
+            self.pin_drag_watch = None;
+            self.pin_settle = None;
             self.report_width(cx);
         }
         cx.notify();
+    }
+
+    /// Start coordinate of the first launcher along the island's main axis (glass-relative dock units).
+    fn pin_origin(&self, cx: &App) -> f32 {
+        if super::host::vertical(cx) {
+            self.wanted_length(cx) - plan::SIDE_PAD - pins_extra(self.pins_n) + PIN_START_GAP
+        } else {
+            self.base_width() - plan::SIDE_PAD + PIN_START_GAP
+        }
+    }
+
+    /// Converts a window logical point to glass-relative dock units `(main, cross)`.
+    fn glass_point(&self, at: Point<Pixels>, cx: &App) -> (f32, f32) {
+        let k = super::host::side_size_on(self.mon, cx);
+        let [ml, mt, ..] = super::host::insets_on(self.mon, Kind::Left, cx).margins;
+        let point = ((f32::from(at.x) - ml) / k, (f32::from(at.y) - mt) / k);
+        if super::host::vertical(cx) { (point.1, point.0) } else { point }
+    }
+
+    fn pin_glass_rect(&self, cx: &App) -> [f32; 4] {
+        [0.0, 0.0, self.wanted_length(cx), super::host::side_height_on(self.mon, cx)]
+    }
+
+    fn pin_pressed(&mut self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let (x, _) = self.glass_point(at, cx);
+        self.pin_press_at = Some((ix, x));
+        self.pin_swallow_click = false;
+        self.pin_right.press(false);
+    }
+
+    fn pin_drag_pointer(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let left = ev.pressed_button == Some(MouseButton::Left);
+        let (x, y) = self.glass_point(ev.position, cx);
+        if self.pin_drag.is_none() {
+            let Some((ix, x0)) = self.pin_press_at else { return };
+            if !left {
+                self.pin_press_at = None;
+                return;
+            }
+            if reorder::press_kind(x - x0) != reorder::Press::Drag {
+                return;
+            }
+            self.begin_pin_drag(ix, x, cx);
+            if self.pin_drag.is_none() {
+                return;
+            }
+        }
+        if !left {
+            self.end_pin_drag(false, cx);
+            return;
+        }
+        let now = self.now_ms();
+        let slots = pin_slots_from(self.pin_origin(cx), self.pins_n);
+        let glass = self.pin_glass_rect(cx);
+        if self.pin_drag.as_mut().is_some_and(|d| d.moved(x, y, glass, &slots, now)) {
+            cx.notify();
+        }
+    }
+
+    fn begin_pin_drag(&mut self, ix: usize, x: f32, cx: &mut Context<Self>) {
+        if self.pins_n < 2 || cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_lock_icons) {
+            return;
+        }
+        let slots = pin_slots_from(self.pin_origin(cx), self.pins_n);
+        let dur = if crate::settings::animations() { reorder::SLIDE_MS } else { 0 };
+        let bounce = plan::lively_bounce(cx.try_global::<crate::settings::Settings>());
+        let Some(drag) = reorder::Drag::begin(vec![reorder::Kind::Pinned; self.pins_n], ix, x, &slots, dur, bounce) else { return };
+        self.pin_drag = Some(drag);
+        self.pin_settle = None;
+        self.pin_swallow_click = true;
+        self.watch_pin_drag(cx);
+        cx.notify();
+    }
+
+    fn watch_pin_drag(&mut self, cx: &mut Context<Self>) {
+        self.pin_drag_watch = Some(cx.spawn(async move |this, cx| {
+            let mut up = 0u32;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
+                let go = this.update(cx, |me, cx| {
+                    if me.pin_drag.is_none() {
+                        return false;
+                    }
+                    up = if rf_win::dock::panel::any_button_down() { 0 } else { up + 1 };
+                    if rf_win::dock::dragkeys::escape_down() || up >= 2 {
+                        me.end_pin_drag(false, cx);
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(go, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn pin_released(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.pin_press_at = None;
+        if self.pin_drag.is_some() {
+            let (x, y) = self.glass_point(at, cx);
+            let now = self.now_ms();
+            let slots = pin_slots_from(self.pin_origin(cx), self.pins_n);
+            let glass = self.pin_glass_rect(cx);
+            if let Some(d) = self.pin_drag.as_mut() {
+                d.moved(x, y, glass, &slots, now);
+            }
+            self.end_pin_drag(true, cx);
+        }
+    }
+
+    fn end_pin_drag(&mut self, commit: bool, cx: &mut Context<Self>) {
+        self.pin_drag_watch = None;
+        let Some(drag) = self.pin_drag.take() else { return };
+        let now = self.now_ms();
+        let slots = pin_slots_from(self.pin_origin(cx), drag.len());
+        let done = drag.finish(commit, &slots, now);
+        if let reorder::Landing::MovePinned { from, to } = done.drop {
+            let mon = self.mon;
+            // Defer to avoid re-entrantly borrowing LeftIsland when MiddleIsland::apply calls pins_changed.
+            cx.defer(move |cx| {
+                if let Some(middle) = super::host::middle_island_on(mon, cx) {
+                    middle.update(cx, |m, cx| m.move_left_pin(from, to, cx));
+                }
+            });
+        }
+        if done.dur > 0 && done.slides.iter().any(|s| s.from != 0.0) {
+            self.pin_settle = Some((done.slides, now + u64::from(done.dur), done.dur));
+        }
+        cx.notify();
+    }
+
+    fn pin_right_down(&mut self, cx: &mut Context<Self>) {
+        let carrying = self.pin_drag.is_some();
+        self.pin_right.press(carrying);
+        if carrying {
+            self.end_pin_drag(false, cx);
+        }
     }
 
     /// The launchers' boxes (dock units from the glass's top left corner), after the rest of the row.
@@ -208,6 +379,9 @@ impl LeftIsland {
     /// A right click at `at` (the window's logical px): on the island's empty glass (or anywhere on the island with Shift held) it
     /// opens the dock's menu; on the logo or a pinned launcher without Shift it is theirs and does nothing here.
     fn right_click(&mut self, at: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+        if self.pin_right.row_up() || self.pin_drag.is_some() {
+            return;
+        }
         // While the glass has grown into the Start panel this row is its bottom row, under the panel's own content: a right click on
         // its empty glass is not a request for the dock's menu.
         if super::grow_host::island_fade(self.mon, Kind::Left, cx).is_some() {
@@ -466,7 +640,10 @@ impl Render for LeftIsland {
         self.sync_hover_grow(cx);
         let now = self.now_ms();
         let frames = self.button.frames(now);
-        if self.button.moving(now) {
+        if self.pin_settle.as_ref().is_some_and(|(_, until, _)| now >= *until) {
+            self.pin_settle = None;
+        }
+        if self.button.moving(now) || self.pin_settle.is_some() || self.pin_drag.as_ref().is_some_and(|d| d.sliding(now)) {
             window.request_animation_frame();
         }
         // a layout that changed the display's room (a monitor, a size) may take the condition line away or give it back: the width is
@@ -623,60 +800,96 @@ impl Render for LeftIsland {
                 .child(text)
         });
 
-        // the pinned apps that are not running, as launchers at the island's right end (issue 137): a click starts the app, a right
-        // click opens its menu, as on the middle island
+        // the pinned apps that are not running, as launchers at the island's right end (issue 137): a click starts the app, dragging
+        // reorders them in the pin list, and a right click opens the app menu, as on the middle island
         let launchers = (self.mon.is_home() && self.pins_n > 0)
             .then(|| super::host::middle_island_on(self.mon, cx).map(|m| m.read(cx).left_pins(24.0 * k * scale_factor)))
             .flatten()
             .filter(|p| !p.is_empty())
             .map(|pins| {
                 let hover = pal.hover_fill().hsla();
+                let origin = self.pin_origin(cx);
+                let slots = pin_slots_from(origin, pins.len());
+                let drag = self.pin_drag.as_ref().filter(|d| d.len() == pins.len());
+                let settle = self.pin_settle.as_ref().filter(|(s, _, _)| s.len() == pins.len());
+                let dragging = drag.is_some();
+                let row_len = pins_row_len(pins.len());
                 // (the Start panel's field stops before the launchers, so they keep their place and take clicks while it is open:
                 // only the weather fades into the room the field takes)
-                let mut row = h_flex().when(!vertical, |d| d.ml(px(PIN_START_GAP * k))).when(vertical, |d| d.flex_col().mt(px(PIN_START_GAP * k))).gap(px(PIN_GAP * k)).items_center();
+                let mut cells: Vec<AnyElement> = Vec::with_capacity(pins.len());
+                let mut held_cell: Option<AnyElement> = None;
                 for (i, (app, picture)) in pins.into_iter().enumerate() {
+                    let held = drag.is_some_and(|d| d.ix == i);
+                    let drawn_x = match drag {
+                        Some(d) => if held { d.held_x(&slots, now) } else { d.item_x(i, &slots, now) },
+                        None => slots[i].0 + settle.map_or(0.0, |(s, _, dur)| s[i].offset(now, *dur)),
+                    };
+                    let pos = (drawn_x - origin) * k;
                     let glass = self.glass.clone();
                     let (for_click, for_menu, menu_pic) = (app.clone(), app.clone(), picture.clone());
                     let face: AnyElement = match picture {
                         Some(im) => gpui_kit::img(im).size(px(24. * k)).into_any_element(),
                         None => text_14(div(), k).child(plan::initial(&app.name)).into_any_element(),
                     };
-                    row = row.child(
-                        div()
-                            .id(("dock-left-pin", i))
-                            .size(px(PIN * k))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8. * k))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .active(move |s| s.bg(plate))
-                            .child(face)
-                            .on_click(move |_, _, _| super::actions::click_app_reporting(&for_click, rf_win::dock::foreground_root(), |_| {}))
-                            .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, window, cx| {
-                                if ev.modifiers.shift {
-                                    return;
-                                }
-                                cx.stop_propagation();
-                                let anchor_x = if super::host::vertical(cx) { (f32::from(window.bounds().origin.y) + f32::from(ev.position.y)) * window.scale_factor() } else { (f32::from(window.bounds().origin.x) + f32::from(ev.position.x)) * window.scale_factor() };
-                                super::app_menu::open(super::app_menu::MenuRequest { app: for_menu.clone(), icon: menu_pic.clone(), anchor_x, glass: glass.clone() }, cx);
-                            }),
-                    );
+                    let cell = div()
+                        .id(("dock-left-pin", i))
+                        .absolute()
+                        .when(!vertical, |d| d.left(px(pos)).top(px(0.)))
+                        .when(vertical, |d| d.top(px(pos)).left(px(0.)))
+                        .size(px(PIN * k))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8. * k))
+                        .cursor_pointer()
+                        .when(held, |d| d.opacity(reorder::LIFT_OPACITY))
+                        .when(!dragging, |d| d.hover(move |s| s.bg(hover)).active(move |s| s.bg(plate)))
+                        .child(face)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.pin_pressed(i, ev.position, cx)))
+                        .on_click(cx.listener(move |me, _, _, _| {
+                            if std::mem::take(&mut me.pin_swallow_click) {
+                                return;
+                            }
+                            super::actions::click_app_reporting(&for_click, rf_win::dock::foreground_root(), |_| {});
+                        }))
+                        .on_mouse_up(MouseButton::Right, cx.listener(move |me, ev: &MouseUpEvent, window, cx| {
+                            if ev.modifiers.shift || me.pin_right.icon_up() || me.pin_drag.is_some() {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            let anchor_x = if super::host::vertical(cx) { (f32::from(window.bounds().origin.y) + f32::from(ev.position.y)) * window.scale_factor() } else { (f32::from(window.bounds().origin.x) + f32::from(ev.position.x)) * window.scale_factor() };
+                            super::app_menu::open(super::app_menu::MenuRequest { app: for_menu.clone(), icon: menu_pic.clone(), anchor_x, glass: glass.clone() }, cx);
+                        }))
+                        .into_any_element();
+                    if held {
+                        held_cell = Some(cell);
+                    } else {
+                        cells.push(cell);
+                    }
                 }
-                row
+                cells.extend(held_cell);
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .when(!vertical, |d| d.ml(px(PIN_START_GAP * k)).w(px(row_len * k)).h(px(PIN * k)))
+                    .when(vertical, |d| d.mt(px(PIN_START_GAP * k)).w(px(PIN * k)).h(px(row_len * k)))
+                    .children(cells)
             });
 
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
         let snow = (crate::seasonal::on(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx)).then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
         super::host::island_box(pal, fallback, k)
             .children(snow)
+            .on_mouse_move(cx.listener(|me, ev: &MouseMoveEvent, _, cx| me.pin_drag_pointer(ev, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.pin_right_down(cx)))
             // a right click on the glass between and around the controls (or Shift+Right-click anywhere on the island): dock menu
             // (the controls are told from the glass by their boxes, `empty.rs::left_controls`, which mirror the row below: padding,
             // logo, gap, field; change one, change both)
             .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.right_click(ev.position, ev.modifiers.shift, cx)))
             // a double click on the same glass shows the desktop (again: brings the windows back), as the island's menu says
             .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.left_down(ev.position, ev.click_count, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.pin_released(ev.position, cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.pin_released(ev.position, cx)))
             .child(h_flex().size_full().when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k))).items_center().when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
     }
 }
@@ -692,6 +905,15 @@ mod tests {
         assert_eq!(width_to_report(330.0, 372.0), Some(372.0));
         assert_eq!(width_to_report(330.0, 330.2), None, "a change below half a pixel is no change");
         assert_eq!(width_to_report(372.0, 330.0), Some(330.0));
+    }
+
+    #[test]
+    fn left_launcher_slots_match_row_geometry() {
+        let slots = super::pin_slots_from(280.0, 3);
+        assert_eq!(slots, vec![(280.0, 32.0), (316.0, 32.0), (352.0, 32.0)]);
+        assert_eq!(super::pins_row_len(0), 0.0);
+        assert_eq!(super::pins_row_len(3), 3.0 * 32.0 + 2.0 * 4.0);
+        assert_eq!(super::pins_extra(3), super::PIN_START_GAP + super::pins_row_len(3));
     }
 
     #[test]

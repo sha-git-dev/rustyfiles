@@ -1098,6 +1098,18 @@ impl MiddleIsland {
         self.left_pins.iter().map(|(a, key, _)| (a.clone(), self.levels.get(key).map(|l| l.pick(px).clone()).or_else(|| self.icons.get(key)))).collect()
     }
 
+    /// Moves a pinned launcher on the left island from slot `from` to slot `to`: updates the pin list at once,
+    /// rebuilds the islands, and writes the new order to disk on a worker thread.
+    pub(super) fn move_left_pin(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let before: Vec<String> = self.pins.iter().map(|p| p.name.clone()).collect();
+        let left: Vec<rf_win::dock::DockApp> = self.left_pins.iter().map(|(a, _, _)| a.clone()).collect();
+        let Some(placed) = reorder::apply_left_move(from, to, &left, &mut self.pins) else { return };
+        let groups = self.last_groups.clone();
+        let foreground = self.last_foreground;
+        self.apply(groups, foreground, cx);
+        super::own_pins::set_order(placed, before, cx);
+    }
+
     /// Win+1 .. Win+9 (issue 91): the `n`-th app of the island (pinned or running; the places and the separator do not count), as a
     /// click on its icon: it starts, comes to the front, or goes down when it is in front, as on Windows' taskbar.
     pub(super) fn open_app_number(&mut self, n: usize, cx: &mut Context<Self>) {
