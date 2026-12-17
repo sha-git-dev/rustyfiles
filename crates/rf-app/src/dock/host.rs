@@ -2478,10 +2478,13 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         apply_opaque(cx);
     }
     if ch.magnify {
-        // The middle islands draw the new strength at once. Without this the last magnified frame stays on show while the
+        // The middle and left islands draw the new strength at once. Without this the last magnified frame stays on show while the
         // pointer moves with magnification off and no new frame is asked for (issue 2431).
         for (_, middle) in middle_islands(cx) {
             middle.update(cx, |_, cx| cx.notify());
+        }
+        for island in left_islands(cx) {
+            island.update(cx, |_, cx| cx.notify());
         }
     }
     if ch.opacity {

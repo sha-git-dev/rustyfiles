@@ -82,6 +82,7 @@ impl LeftIsland {
             custom_icon_gen: 0,
             custom_icon: None,
         };
+        me.sync_hover_grow(cx);
         me.set_weather_source(city, location, cx);
         me
     }
@@ -140,10 +141,16 @@ impl LeftIsland {
         self.t0.elapsed().as_millis() as u64
     }
 
+    fn sync_hover_grow(&mut self, cx: &App) {
+        let grow = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_magnify != crate::settings::DockMagnify::Off);
+        self.button.set_hover_grow(grow, self.now_ms(), crate::settings::animations());
+    }
+
     /// Where the pointer is now relative to the logo (told by the probe in `render` on every mouse move and when the pointer leaves
     /// the window). The toolkit's own hover callback is not used: it reports the pointer as gone on the first mouse move while a
     /// button is down on the element, even one pixel inside it, which would end the press before the button comes up.
     fn logo_pointer(&mut self, inside: bool, cx: &mut Context<Self>) {
+        self.sync_hover_grow(cx);
         if inside == self.button.is_hovered() {
             return;
         }
@@ -456,6 +463,7 @@ impl Render for LeftIsland {
         let secondary = pal.text_secondary().hsla();
 
         // the Start button: the plate, the logo's size and whether more frames are needed all come from its states at this moment
+        self.sync_hover_grow(cx);
         let now = self.now_ms();
         let frames = self.button.frames(now);
         if self.button.moving(now) {

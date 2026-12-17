@@ -327,6 +327,7 @@ pub struct Frame {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StartButton {
     hovered: bool,
+    hover_grow: bool,
     pressed: bool,
     panel_open: bool,
     scale: [Track; DIAGONALS],
@@ -347,6 +348,7 @@ impl StartButton {
     pub fn new() -> StartButton {
         StartButton {
             hovered: false,
+            hover_grow: true,
             pressed: false,
             panel_open: false,
             scale: std::array::from_fn(|_| Track::at_rest(1.0)),
@@ -381,9 +383,22 @@ impl StartButton {
         self.hovered
     }
 
-    /// The size the squares come to rest at now: a little larger under the pointer.
+    /// Whether hovering grows the squares to [`HOVER_SCALE`]. Off when dock icon magnification is disabled.
+    pub fn set_hover_grow(&mut self, grow: bool, now: u64, animate: bool) {
+        if self.hover_grow == grow {
+            return;
+        }
+        self.hover_grow = grow;
+        if self.hovered && !self.pressed {
+            let target = self.rest();
+            let ease = if target > 1.0 { Ease::Out } else { Ease::InOut };
+            go_wave(&mut self.scale, now, animate, &[(0, if animate { HOVER_MS } else { 0 }, target, ease)]);
+        }
+    }
+
+    /// The size the squares come to rest at now: a little larger under the pointer when hover growth is enabled.
     fn rest(&self) -> f32 {
-        if self.hovered { HOVER_SCALE } else { 1.0 }
+        if self.hovered && self.hover_grow { HOVER_SCALE } else { 1.0 }
     }
 
     /// The logo lights up or goes back as the states ask: lit while the Start panel is open.
@@ -404,13 +419,13 @@ impl StartButton {
         go_wave(&mut self.spread, now, true, &[(0, RELEASE_UP_MS, SPREAD_OVERSHOOT, Ease::Out), (0, RELEASE_SETTLE_MS, 0.0, Ease::InOut)]);
     }
 
-    /// The pointer came onto the button: the squares grow a little, in a wave (not while a press holds them small).
+    /// The pointer came onto the button: the squares grow a little, in a wave (not while a press holds them small or hover growth is off).
     pub fn enter(&mut self, now: u64, animate: bool) {
         if self.hovered {
             return;
         }
         self.hovered = true;
-        if !self.pressed {
+        if !self.pressed && self.hover_grow {
             go_wave(&mut self.scale, now, animate, &[(0, if animate { HOVER_MS } else { 0 }, HOVER_SCALE, Ease::Out)]);
         }
     }
@@ -422,7 +437,7 @@ impl StartButton {
             return;
         }
         self.hovered = false;
-        if !self.pressed {
+        if !self.pressed && self.hover_grow {
             go_wave(&mut self.scale, now, animate, &[(0, if animate { HOVER_MS } else { 0 }, 1.0, Ease::InOut)]);
         }
     }
@@ -876,6 +891,30 @@ mod tests {
         b.panel_changed(false, end + 20, ON);
         b.panel_changed(true, end + 5000, ON);
         assert!(b.moving(end + 5010));
+    }
+
+    #[test]
+    fn with_hover_grow_off_hovering_keeps_the_squares_at_rest() {
+        let mut b = StartButton::new();
+        b.set_hover_grow(false, 0, ON);
+        b.enter(100, ON);
+        assert!(b.is_hovered());
+        assert!(!b.moving(100));
+        assert_eq!(b.frames(100), [at_rest(); DIAGONALS]);
+        assert_eq!(b.frames(100 + u64::from(HOVER_MS) + u64::from(STAGGER_MS) * 2), [at_rest(); DIAGONALS]);
+        b.press(400, ON);
+        b.release(500, true, ON);
+        let settled = 500 + u64::from(RELEASE_MS) + u64::from(STAGGER_MS) * 2;
+        assert_eq!(b.frames(settled), [at_rest(); DIAGONALS]);
+        b.leave(settled + 50, ON);
+        assert!(!b.moving(settled + 50));
+
+        // Disabling hover growth while hovered eases back to rest.
+        let mut c = StartButton::new();
+        c.enter(0, OFF);
+        assert_eq!(c.frame(0), hovered());
+        c.set_hover_grow(false, 50, OFF);
+        assert_eq!(c.frames(50), [at_rest(); DIAGONALS]);
     }
 
     #[test]
