@@ -15,15 +15,16 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{Access, HintNotice, HintTimer};
+use super::{Access, HintNotice, HintTimer, NotifApp};
 use crate::sysstatus::{Subscription, init_mta};
 use crate::watch::DirWatch;
 
-/// What the dot knows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the dot knows: access status, total count, and active app ids/max toast ids (never notification texts).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DotCount {
     pub access: Access,
     pub count: usize,
+    pub apps: Vec<NotifApp>,
 }
 
 enum Msg {
@@ -116,26 +117,27 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
         // (the timer only decides WHEN; every wait below is the time it asks for, so a second hint inside the wait cannot shorten it)
         let mut timer = HintTimer::default();
         let tell = |c: DotCount, last: &mut Option<DotCount>| {
-            if *last != Some(c) {
-                callback(c);
+            if last.as_ref() != Some(&c) {
+                callback(c.clone());
                 *last = Some(c);
             }
         };
         let read = |last_read: &mut Option<Instant>| -> (Option<DotCount>, Instant, bool) {
             let before = dir.as_deref().map(db_stamp);
-            let got = super::listener::count_now().map(|(access, count)| DotCount { access, count });
+            let got = super::listener::summary_now().map(|(access, count, apps)| DotCount { access, count, apps });
             let after = dir.as_deref().map(db_stamp);
             let finished = Instant::now();
             *last_read = Some(finished);
-            let may_read = got.is_some_and(|c| c.access.may_read());
+            let may_read = got.as_ref().is_some_and(|c| c.access.may_read());
             let wrote_self = may_read && matches!((before, after), (Some(a), Some(b)) if a != b);
             (got, finished, wrote_self)
         };
         let (initial, finished, wrote_self) = read(&mut last_read);
+        let has_initial = initial.is_some();
         if let Some(c) = initial {
             tell(c, &mut last);
         }
-        log_notice("dot", timer.read_done(initial.is_some(), finished, wrote_self));
+        log_notice("dot", timer.read_done(has_initial, finished, wrote_self));
         loop {
             let msg = match timer.due(last_read) {
                 None => match rx.recv() {
@@ -151,15 +153,16 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
             match msg {
                 Some(Msg::Quit) => break,
                 Some(Msg::Set(c)) => {
+                    let has_items = c.access.may_read() && c.count > 0;
                     tell(c, &mut last);
                     let now = Instant::now();
                     last_read = Some(now);
-                    timer.panel_told(now, c.access.may_read() && c.count > 0);
+                    timer.panel_told(now, has_items);
                 }
                 Some(Msg::Hint(at)) => timer.hint(at),
                 Some(Msg::Pause(p)) => timer.set_paused(p, Instant::now()),
                 None => {
-                    let before = last;
+                    let before = last.clone();
                     let (got, finished, wrote_self) = read(&mut last_read);
                     if let Some(c) = got {
                         tell(c, &mut last);

@@ -18,7 +18,7 @@ use windows::UI::Notifications::{NotificationKinds, UserNotification};
 use windows::core::HSTRING;
 
 use super::hint::{db_stamp, log_notice, notifications_dir};
-use super::{Access, Fake, HintTimer, MAX_BODY, MAX_TITLE, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, fake_from_env, fake_toasts, now_unix, panel_wait, removal_enabled, take_turn, unix_from_ticks};
+use super::{Access, Fake, HintTimer, MAX_BODY, MAX_TITLE, NotifApp, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, apps_from_toasts, fake_from_env, fake_toasts, now_unix, panel_wait, removal_enabled, summarize_apps, take_turn, unix_from_ticks};
 use crate::sysstatus::{Subscription, init_mta};
 use crate::watch::DirWatch;
 
@@ -268,19 +268,43 @@ fn cut(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// The number of notifications in the list, for the bell's dot, read once on the calling thread (a worker; it starts COM as MTA).
-/// `None` when the list cannot be read; `Some((access, n))` otherwise. The notifications themselves are dropped at once.
-pub fn count_now() -> Option<(Access, usize)> {
+/// The number of notifications in the list and the apps that currently have active toasts, read once on the calling thread
+/// (a worker; it starts COM as MTA). Reads only toast ids and app identities — never notification titles or bodies.
+pub fn summary_now() -> Option<(Access, usize, Vec<NotifApp>)> {
     if let Some(f) = fake_from_env() {
         let s = fake_snapshot(f, &fake_toasts(now_unix()));
-        return Some((s.access, s.toasts.len()));
+        let apps = apps_from_toasts(&s.toasts);
+        return Some((s.access, s.toasts.len(), apps));
     }
     init_mta();
     let l = UserNotificationListener::Current().ok()?;
     let access = access_of(raw_access(&l));
     if !access.may_read() {
-        return Some((access, 0));
+        return Some((access, 0, Vec::new()));
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
-    Some((access, list.Size().ok()? as usize))
+    let n = list.Size().ok()?;
+    let mut records = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let Ok(item) = list.GetAt(i) else { continue };
+        let Ok(id) = item.Id() else { continue };
+        let (app_id, mut app) = match item.AppInfo() {
+            Ok(info) => (
+                info.AppUserModelId().map(|s| s.to_string()).unwrap_or_default(),
+                info.DisplayInfo().and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default(),
+            ),
+            Err(_) => (String::new(), String::new()),
+        };
+        if app.trim().is_empty() && !app_id.trim().is_empty() {
+            app = crate::sysstatus::media::app_name(&app_id);
+        }
+        records.push((id, app_id, app));
+    }
+    Some((access, n as usize, summarize_apps(records)))
+}
+
+/// The number of notifications in the list, for the bell's dot, read once on the calling thread (a worker; it starts COM as MTA).
+/// `None` when the list cannot be read; `Some((access, n))` otherwise. The notifications themselves are dropped at once.
+pub fn count_now() -> Option<(Access, usize)> {
+    summary_now().map(|(access, count, _)| (access, count))
 }

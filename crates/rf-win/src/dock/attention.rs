@@ -47,6 +47,18 @@ pub fn apply(set: &mut HashSet<isize>, code: usize, hwnd: isize, foreground: isi
     }
 }
 
+/// Like [`apply`], normalizing an owned/child `raw_hwnd` to its root taskbar window `root_hwnd` (e.g. a UWP `CoreWindow` inside
+/// `ApplicationFrameWindow`) and treating a minimized foreground window as not visibly in front (`foreground_iconic`).
+pub fn apply_resolved(set: &mut HashSet<isize>, code: usize, raw_hwnd: isize, root_hwnd: isize, foreground_root: isize, foreground_iconic: bool) -> bool {
+    let target = if root_hwnd != 0 { root_hwnd } else { raw_hwnd };
+    let front = if foreground_iconic { 0 } else { foreground_root };
+    let mut changed = apply(set, code, target, front);
+    if raw_hwnd != 0 && raw_hwnd != target && matches!(code, HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED | HSHELL_WINDOWDESTROYED) {
+        changed |= set.remove(&raw_hwnd);
+    }
+    changed
+}
+
 /// Does window `hwnd` want attention?
 pub fn wants(hwnd: isize) -> bool {
     WANTING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&hwnd))
@@ -109,7 +121,7 @@ fn run() {
 
 unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
-    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetForegroundWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetForegroundWindow, IsIconic};
     if msg != message_id() {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
@@ -123,14 +135,17 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
         }
         return LRESULT(1);
     }
-    let front = unsafe { GetForegroundWindow() }.0 as isize;
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_iconic = !fg.0.is_null() && unsafe { IsIconic(fg) }.as_bool();
+    let fg_root = super::root_of(fg.0 as isize);
+    let target_root = super::root_of(lp.0);
     let changed = {
         let mut guard = WANTING.lock().unwrap_or_else(|e| e.into_inner());
-        apply(guard.get_or_insert_with(HashSet::new), wp.0, lp.0, front)
+        apply_resolved(guard.get_or_insert_with(HashSet::new), wp.0, lp.0, target_root, fg_root, fg_iconic)
     };
     if changed {
         if wp.0 == HSHELL_FLASH {
-            log::debug!("dock: window {:#x} asks for attention", lp.0);
+            log::debug!("dock: window {:#x} (root {:#x}) asks for attention", lp.0, target_root);
         }
         if let Some(f) = NOTIFY.get() {
             f();
@@ -157,5 +172,23 @@ mod tests {
         apply(&mut s, HSHELL_FLASH, 11, 99);
         assert!(apply(&mut s, HSHELL_WINDOWDESTROYED, 11, 99), "a closed window wants nothing");
         assert!(!apply(&mut s, HSHELL_FLASH, 0, 99), "no window, no dot");
+    }
+
+    #[test]
+    fn child_flashes_map_to_root_window_and_minimized_foreground_still_flashes() {
+        let mut s = HashSet::new();
+        // A hosted/owned window (e.g. UWP CoreWindow 101) flashing marks its root frame (100).
+        assert!(apply_resolved(&mut s, HSHELL_FLASH, 101, 100, 999, false));
+        assert!(s.contains(&100));
+        // Activating either the root or its child clears the root entry.
+        assert!(apply_resolved(&mut s, HSHELL_WINDOWACTIVATED, 101, 100, 100, false));
+        assert!(s.is_empty());
+
+        // A minimized window that Windows still reports as foreground must not drop its own flash.
+        assert!(apply_resolved(&mut s, HSHELL_FLASH, 200, 200, 200, true));
+        assert!(s.contains(&200));
+        // A non-minimized foreground window flashing is already seen.
+        assert!(!apply_resolved(&mut s, HSHELL_FLASH, 300, 300, 300, false));
+        assert!(!s.contains(&300));
     }
 }

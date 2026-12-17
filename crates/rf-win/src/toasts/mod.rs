@@ -69,6 +69,62 @@ impl fmt::Debug for Toast {
     }
 }
 
+/// Summary of one app that currently has active Windows toast notifications.
+/// Stores only app identity and the newest toast id — never notification titles or bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifApp {
+    pub app_id: String,
+    pub app: String,
+    pub max_id: u32,
+}
+
+/// Collapses `(toast_id, app_id, app_name)` records into one [`NotifApp`] per app, keeping the highest toast id
+/// in a deterministic order so equality checks are independent of Windows' listing order.
+pub fn summarize_apps(items: impl IntoIterator<Item = (u32, String, String)>) -> Vec<NotifApp> {
+    let mut by_key: std::collections::HashMap<String, NotifApp> = std::collections::HashMap::new();
+    for (id, app_id, app) in items {
+        let key = if !app_id.trim().is_empty() {
+            format!("id:{}", app_id.trim().to_ascii_lowercase())
+        } else if !app.trim().is_empty() {
+            format!("name:{}", app.trim().to_ascii_lowercase())
+        } else {
+            continue;
+        };
+        match by_key.get_mut(&key) {
+            Some(entry) => {
+                if id >= entry.max_id {
+                    entry.max_id = id;
+                    if !app_id.trim().is_empty() {
+                        entry.app_id = app_id;
+                    }
+                    if !app.trim().is_empty() {
+                        entry.app = app;
+                    }
+                } else if entry.app.trim().is_empty() && !app.trim().is_empty() {
+                    entry.app = app;
+                }
+            }
+            None => {
+                by_key.insert(key, NotifApp { app_id, app, max_id: id });
+            }
+        }
+    }
+    let mut out: Vec<NotifApp> = by_key.into_values().collect();
+    out.sort_by(|a, b| {
+        a.app_id
+            .to_ascii_lowercase()
+            .cmp(&b.app_id.to_ascii_lowercase())
+            .then_with(|| a.app.to_ascii_lowercase().cmp(&b.app.to_ascii_lowercase()))
+            .then_with(|| a.max_id.cmp(&b.max_id))
+    });
+    out
+}
+
+/// Summarizes active apps from a full toast list (discarding all notification text).
+pub fn apps_from_toasts(toasts: &[Toast]) -> Vec<NotifApp> {
+    summarize_apps(toasts.iter().map(|t| (t.id, t.app_id.clone(), t.app.clone())))
+}
+
 // ------------------------------------------------------------------ access
 
 /// What Windows reports about the user's choice for notification access.
@@ -445,6 +501,9 @@ pub const HINT_ECHO_MAX: Duration = Duration::from_secs(30);
 /// Intentional last-resort circuit breaker: if Windows keeps rewriting the database past the 30 s echo window, pausing the
 /// bell count until the user opens the panel is better than looping disk writes in the background forever.
 pub const HINT_LOOP_STOP: u32 = 6;
+/// A quiet gap at least this long between two reads proves the folder is not in a tight self-echo loop, so the streak of
+/// unchanged reads resets instead of accumulating unrelated Windows database flushes across hours of uptime.
+pub const HINT_IDLE_DECAY: Duration = Duration::from_secs(300);
 
 /// What [`HintTimer::read_done`] noticed about the folder, for one line in the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -516,6 +575,8 @@ pub struct HintTimer {
     ignore_until: Option<Instant>,
     /// Hard stop when a self-writing folder still kept waking up past the echo window.
     stopped: bool,
+    /// When the last read finished, so unrelated database flushes hours apart do not accumulate into [`HINT_LOOP_STOP`].
+    last_finished: Option<Instant>,
 }
 
 impl HintTimer {
@@ -541,6 +602,7 @@ impl HintTimer {
         }
         self.idle_reads = 0;
         self.stopped = false;
+        self.last_finished = None;
         if has_items {
             let until = now + self.echo_window();
             self.ignore_until = Some(self.ignore_until.map_or(until, |prev| prev.max(until)));
@@ -560,6 +622,7 @@ impl HintTimer {
         } else {
             self.idle_reads = 0;
             self.stopped = false;
+            self.last_finished = None;
             if !std::mem::take(&mut self.told_while_paused) {
                 self.ignore_until = None;
                 self.hint(now);
@@ -600,6 +663,10 @@ impl HintTimer {
     /// still loops past the adaptive echo window, hint reads stop altogether until the panel is opened.
     pub fn read_done(&mut self, changed: bool, finished: Instant, wrote_self: bool) -> HintNotice {
         self.burst = None;
+        if !self.stopped && self.last_finished.is_some_and(|prev| finished.saturating_duration_since(prev) >= HINT_IDLE_DECAY) {
+            self.idle_reads = 0;
+        }
+        self.last_finished = Some(finished);
         let first_self_write = wrote_self && !self.self_writes;
         if wrote_self {
             self.self_writes = true;
@@ -988,6 +1055,40 @@ mod tests {
         assert_eq!(t.due(Some(cursor + Duration::from_secs(3_611))), None, "panel already told the count: no redundant read on close");
         t.hint(cursor + Duration::from_secs(3_630));
         assert!(t.due(Some(cursor + Duration::from_secs(3_611))).is_some(), "hints resume after the panel is used");
+    }
+
+    #[test]
+    fn isolated_unchanged_reads_hours_apart_do_not_trip_the_loop_stop() {
+        let b = Instant::now();
+        let mut t = HintTimer::default();
+        assert_eq!(t.read_done(true, b, true), HintNotice::SelfWriteEchoIgnored);
+        let mut cursor = b;
+        for _ in 0..(HINT_LOOP_STOP + 4) {
+            cursor += HINT_IDLE_DECAY + Duration::from_secs(60);
+            assert_ne!(t.read_done(false, cursor, true), HintNotice::Stopped);
+        }
+        t.hint(cursor + Duration::from_secs(10));
+        assert!(t.due(Some(cursor)).is_some(), "background hint reads stay active across long quiet periods");
+    }
+
+    #[test]
+    fn summarize_apps_tracks_highest_toast_id_independently_of_order() {
+        let a = summarize_apps([
+            (10, "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App".into(), "WhatsApp".into()),
+            (15, "5319275a.whatsappdesktop_cv1g1gvanyjgm!app".into(), "WhatsApp".into()),
+            (7, "".into(), "Slack".into()),
+        ]);
+        let b = summarize_apps([
+            (7, "".into(), "Slack".into()),
+            (15, "5319275a.whatsappdesktop_cv1g1gvanyjgm!app".into(), "WhatsApp".into()),
+            (10, "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App".into(), "WhatsApp".into()),
+        ]);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].app, "Slack");
+        assert_eq!(a[0].max_id, 7);
+        assert_eq!(a[1].app, "WhatsApp");
+        assert_eq!(a[1].max_id, 15);
     }
 
     /// Issue 824 fallback: even when no synchronous write is seen, a folder that keeps changing while the count stays slows down

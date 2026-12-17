@@ -818,7 +818,7 @@ impl Render for LeftIsland {
                 // only the weather fades into the room the field takes)
                 let mut cells: Vec<AnyElement> = Vec::with_capacity(pins.len());
                 let mut held_cell: Option<AnyElement> = None;
-                for (i, (app, picture)) in pins.into_iter().enumerate() {
+                for (i, (app, picture, wants)) in pins.into_iter().enumerate() {
                     let held = drag.is_some_and(|d| d.ix == i);
                     let drawn_x = match drag {
                         Some(d) => if held { d.held_x(&slots, now) } else { d.item_x(i, &slots, now) },
@@ -831,6 +831,27 @@ impl Render for LeftIsland {
                         Some(im) => gpui_kit::img(im).size(px(24. * k)).into_any_element(),
                         None => text_14(div(), k).child(plan::initial(&app.name)).into_any_element(),
                     };
+                    let icon_box = div()
+                        .relative()
+                        .size(px(24. * k))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(face)
+                        .when(wants, |d| {
+                            let r = 7.5 * k;
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-1. * k))
+                                    .right(px(-1. * k))
+                                    .size(px(r))
+                                    .rounded_full()
+                                    .bg(super::look::attention_dot().hsla())
+                                    .border(px((1. * k).max(1.0)))
+                                    .border_color(gpui::hsla(0., 0., 1., 0.9)),
+                            )
+                        });
                     let cell = div()
                         .id(("dock-left-pin", i))
                         .absolute()
@@ -844,7 +865,7 @@ impl Render for LeftIsland {
                         .cursor_pointer()
                         .when(held, |d| d.opacity(reorder::LIFT_OPACITY))
                         .when(!dragging, |d| d.hover(move |s| s.bg(hover)).active(move |s| s.bg(plate)))
-                        .child(face)
+                        .child(icon_box)
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.pin_pressed(i, ev.position, cx)))
                         .on_click(cx.listener(move |me, _, _, _| {
                             if std::mem::take(&mut me.pin_swallow_click) {

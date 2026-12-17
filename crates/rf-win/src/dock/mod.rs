@@ -153,6 +153,14 @@ pub fn foreground_root() -> isize {
     root_in_front(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }).0 as isize
 }
 
+/// Resolves `hwnd` to its root owner / host window (same rule as [`foreground_root`]).
+pub(crate) fn root_of(hwnd: isize) -> isize {
+    if hwnd == 0 {
+        return 0;
+    }
+    root_in_front(windows::Win32::Foundation::HWND(hwnd as *mut _)).0 as isize
+}
+
 /// [`foreground_root`] as a function of the window in front, with its root owner and root read: [`choose_root`] decides.
 fn root_in_front(fg: windows::Win32::Foundation::HWND) -> windows::Win32::Foundation::HWND {
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GA_ROOTOWNER, GetAncestor};
