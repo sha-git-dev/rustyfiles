@@ -138,7 +138,8 @@ impl<A: ThumbApi> ThumbSet<A> {
     }
 
     /// Draws every picture `opacity` solid (255: as [`ThumbSet::show`] left it). DWM draws the pictures over whatever the window
-    /// paints, so what has to be seen across them, the label of a dragged card, needs them faint for that long.
+    /// paints, so what has to be seen across them, the label of a dragged card, needs them faint for that long
+    /// (pull request 4418).
     pub fn set_opacity(&mut self, opacity: u8) {
         for &t in &self.registered {
             self.api.set_opacity(t, opacity);

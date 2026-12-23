@@ -31,7 +31,7 @@ use crate::shell::desktops;
 use crate::t;
 use crate::theme::Palette as ThemePalette;
 
-/// How solid the live pictures are while a card is dragged (of 255).
+/// How solid the live pictures are while a card is dragged (of 255; pull request 4418).
 const DRAG_PICTURE_OPACITY: u8 = 64;
 
 /// Payload dragged from a window card onto a virtual desktop pill (or "+ New desktop") in Task View.
@@ -40,7 +40,7 @@ struct DragWindow {
     hwnd: isize,
     title: String,
     dark: bool,
-    /// Where on its card the drag began, from the card's corner: GPUI keeps the drag's view that far from the pointer.
+    /// Where on its card the drag began, from the card's corner: GPUI keeps the drag's view that far from the pointer (4418).
     grab: Point<Pixels>,
 }
 
@@ -50,7 +50,7 @@ const DRAG_LABEL_MAX_W: f32 = 220.;
 const DRAG_LABEL_PAD: f32 = 10.;
 
 /// Where the label of a dragged card stands: below and right of the pointer, inside the window that paints it (nothing of it shows
-/// past the edge), and above the pointer when there is no room below, as over the desktops at the bottom.
+/// past the edge), and above the pointer when there is no room below, as over the desktops at the bottom (pull request 4418).
 fn drag_label_at(pointer: (f32, f32), label: (f32, f32), area: (f32, f32)) -> (f32, f32) {
     let x = (pointer.0 + 8.).min(area.0 - label.0 - 4.).max(4.);
     let below = pointer.1 + 14.;
@@ -355,7 +355,8 @@ impl SwitcherView {
     }
 
     /// The label of a dragged card is painted by this window, and DWM draws the live pictures over all it paints: they are faint
-    /// while a drag lasts, so the label is read across them. Asked at every look of the guard, which sees each way a drag ends.
+    /// while a drag lasts, so the label is read across them. Asked at every look of the guard, which sees each way a drag ends
+    /// (pull request 4418).
     fn fade_pictures_for_drag(&mut self, cx: &App) {
         let dragging = cx.has_active_drag();
         if self.faded != dragging
