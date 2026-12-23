@@ -26,6 +26,8 @@ pub trait ThumbApi {
     fn source_size(&mut self, thumb: isize) -> Option<(i32, i32)>;
     /// Draws the thumbnail into `rect` (the destination window's client coordinates).
     fn place(&mut self, thumb: isize, rect: Rect) -> anyhow::Result<()>;
+    /// How solid the thumbnail is drawn, 0 (not seen) to 255; its place and whether it is shown stay as they are.
+    fn set_opacity(&mut self, thumb: isize, opacity: u8);
     fn unregister(&mut self, thumb: isize);
     /// The source window's outer size, device px, read without DWM (the fallback when a size cannot be had from a registration).
     fn window_size(&mut self, _source: isize) -> Option<(i32, i32)> {
@@ -135,6 +137,15 @@ impl<A: ThumbApi> ThumbSet<A> {
             .collect()
     }
 
+    /// Draws every picture `opacity` solid (255: as [`ThumbSet::show`] left it). DWM draws the pictures over whatever the window
+    /// paints, so what has to be seen across them, the label of a dragged card, needs them faint for that long
+    /// (pull request 4418).
+    pub fn set_opacity(&mut self, opacity: u8) {
+        for &t in &self.registered {
+            self.api.set_opacity(t, opacity);
+        }
+    }
+
     /// How many pictures are registered now.
     pub fn count(&self) -> usize {
         self.registered.len()
@@ -182,6 +193,15 @@ impl ThumbApi for Dwm {
         };
         unsafe { DwmUpdateThumbnailProperties(thumb, &props)? };
         Ok(())
+    }
+
+    fn set_opacity(&mut self, thumb: isize, opacity: u8) {
+        use windows::Win32::Graphics::Dwm::{DWM_THUMBNAIL_PROPERTIES, DwmUpdateThumbnailProperties};
+        // OPACITY 0x4 alone: DWM keeps the rest as it was given
+        let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: 0x4, opacity, ..Default::default() };
+        if let Err(e) = unsafe { DwmUpdateThumbnailProperties(thumb, &props) } {
+            log::debug!("switcher: a picture keeps its opacity: {e:#}");
+        }
     }
 
     fn unregister(&mut self, thumb: isize) {
@@ -268,6 +288,9 @@ mod tests {
                 anyhow::bail!("bad rect");
             }
             Ok(())
+        }
+        fn set_opacity(&mut self, thumb: isize, opacity: u8) {
+            self.log.borrow_mut().calls.push(format!("opacity {thumb} {opacity}"));
         }
         fn unregister(&mut self, thumb: isize) {
             let mut l = self.log.borrow_mut();
@@ -401,6 +424,19 @@ mod tests {
         assert_eq!(pics[0], Picture::Icon);
         drop(set);
         assert!(log.borrow().live.is_empty(), "nothing is left registered");
+    }
+
+    #[test]
+    fn an_opacity_reaches_every_picture_and_places_none_again() {
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut api = Fake::new(&log);
+        api.refuse = vec![0x20];
+        let mut set = ThumbSet::new(api, 7);
+        set.show(&[(0x10, false, BOX), (0x20, false, BOX), (0x30, false, BOX)]);
+        log.borrow_mut().calls.clear();
+        set.set_opacity(64);
+        set.set_opacity(255);
+        assert_eq!(log.borrow().calls, vec!["opacity 1 64", "opacity 2 64", "opacity 1 255", "opacity 2 255"]);
     }
 
     #[test]

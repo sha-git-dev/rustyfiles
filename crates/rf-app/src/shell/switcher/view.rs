@@ -31,27 +31,67 @@ use crate::shell::desktops;
 use crate::t;
 use crate::theme::Palette as ThemePalette;
 
+/// How solid the live pictures are while a card is dragged (of 255; pull request 4418).
+const DRAG_PICTURE_OPACITY: u8 = 64;
+
 /// Payload dragged from a window card onto a virtual desktop pill (or "+ New desktop") in Task View.
 #[derive(Clone)]
 struct DragWindow {
     hwnd: isize,
     title: String,
     dark: bool,
+    /// Where on its card the drag began, from the card's corner: GPUI keeps the drag's view that far from the pointer (4418).
+    grab: Point<Pixels>,
+}
+
+/// The label of a dragged card: its height, the widest it gets and the space beside its text.
+const DRAG_LABEL_H: f32 = 32.;
+const DRAG_LABEL_MAX_W: f32 = 220.;
+const DRAG_LABEL_PAD: f32 = 10.;
+
+/// Where the label of a dragged card stands: below and right of the pointer, inside the window that paints it (nothing of it shows
+/// past the edge), and above the pointer when there is no room below, as over the desktops at the bottom (pull request 4418).
+fn drag_label_at(pointer: (f32, f32), label: (f32, f32), area: (f32, f32)) -> (f32, f32) {
+    let x = (pointer.0 + 8.).min(area.0 - label.0 - 4.).max(4.);
+    let below = pointer.1 + 14.;
+    let y = if below + label.1 <= area.1 - 4. { below } else { (pointer.1 - label.1 - 6.).max(4.) };
+    (x, y)
 }
 
 impl Render for DragWindow {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        div()
-            .px(px(10.))
-            .py(px(6.))
-            .max_w(px(220.))
-            .rounded(px(8.))
-            .bg(with_alpha(theme.accent, 0.92))
-            .text_color(gpui_kit::white())
-            .text_size(px(12.))
-            .truncate()
-            .child(self.title.clone())
+        // (one line: a title may hold a line break, which cannot be measured as a line)
+        let title: SharedString = self.title.replace(['\r', '\n'], " ").into();
+        let run = TextRun {
+            len: title.len(),
+            font: window.text_style().font(),
+            color: gpui_kit::white(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let text_w = f32::from(window.text_system().shape_line(title.clone(), px(12.), &[run], None).width);
+        let w = (text_w.ceil() + 1. + 2. * DRAG_LABEL_PAD).min(DRAG_LABEL_MAX_W);
+        let (mouse, area) = (window.mouse_position(), window.viewport_size());
+        let (x, y) = drag_label_at((mouse.x.into(), mouse.y.into()), (w, DRAG_LABEL_H), (area.width.into(), area.height.into()));
+        div().child(
+            div()
+                .relative()
+                .left(px(x) - (mouse.x - self.grab.x))
+                .top(px(y) - (mouse.y - self.grab.y))
+                .w(px(w))
+                .h(px(DRAG_LABEL_H))
+                .px(px(DRAG_LABEL_PAD))
+                .py(px(6.))
+                .line_height(px(20.))
+                .rounded(px(8.))
+                .bg(with_alpha(theme.accent, 0.92))
+                .text_color(gpui_kit::white())
+                .text_size(px(12.))
+                .truncate()
+                .child(title),
+        )
     }
 }
 
@@ -108,6 +148,8 @@ pub struct SwitcherView {
     /// What each card shows, once the pictures are registered (before: `None`, a plain box).
     pictures: Vec<Option<Picture>>,
     thumbs: Option<ThumbSet<Dwm>>,
+    /// The pictures are drawn faint: a card is being dragged (see `fade_pictures_for_drag`).
+    faded: bool,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
     /// The look at the foreground and the mouse every 50 ms while the switcher is open (it ends with the window).
@@ -237,6 +279,7 @@ impl SwitcherView {
             previous,
             pictures: vec![None; count],
             thumbs: None,
+            faded: false,
             popup: None,
             _watch: None,
             _guard: None,
@@ -308,6 +351,20 @@ impl SwitcherView {
         let mut set = ThumbSet::new(Dwm, self.hwnd);
         self.pictures = set.show(&cards).into_iter().map(Some).collect();
         self.thumbs = Some(set);
+        self.faded = false; // (new registrations are drawn solid)
+    }
+
+    /// The label of a dragged card is painted by this window, and DWM draws the live pictures over all it paints: they are faint
+    /// while a drag lasts, so the label is read across them. Asked at every look of the guard, which sees each way a drag ends
+    /// (pull request 4418).
+    fn fade_pictures_for_drag(&mut self, cx: &App) {
+        let dragging = cx.has_active_drag();
+        if self.faded != dragging
+            && let Some(set) = &mut self.thumbs
+        {
+            set.set_opacity(if dragging { DRAG_PICTURE_OPACITY } else { 255 });
+            self.faded = dragging;
+        }
     }
 
     /// While the window is open: a look at the foreground and the mouse every 50 ms. A click outside puts it away; a window that
@@ -321,7 +378,10 @@ impl SwitcherView {
             let mut been_front = false;
             loop {
                 cx.background_executor().timer(WATCH_EVERY).await;
-                let Ok((hooked, held, rect)) = this.update(cx, |this, cx| (this.hooked, this.hold_open(cx), this.layout.window)) else {
+                let Ok((hooked, held, rect)) = this.update(cx, |this, cx| {
+                    this.fade_pictures_for_drag(cx);
+                    (this.hooked, this.hold_open(cx), this.layout.window)
+                }) else {
                     break;
                 };
                 if held {
@@ -751,6 +811,7 @@ impl Render for SwitcherView {
                 hwnd: item.hwnd,
                 title: title.to_string(),
                 dark: self.dark,
+                grab: Point::default(),
             });
             let picture_box = div()
                 .absolute()
@@ -816,7 +877,9 @@ impl Render for SwitcherView {
                     .when(!is_selected, |d| d.hover(|s| s.bg(with_alpha(theme.accent, 0.10))))
                     .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| this.hover(i, cx)))
                     .cursor_pointer()
-                    .when_some(drag_payload, |d, payload| d.on_drag(payload, |p: &DragWindow, _, _, cx| cx.new(|_| p.clone())))
+                    .when_some(drag_payload, |d, payload| d.on_drag(payload, |p: &DragWindow, grab, _, cx| {
+                        cx.new(|_| DragWindow { grab, ..p.clone() })
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| this.click(i, cx)))
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| this.close_card(i, cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -983,7 +1046,17 @@ mod tests {
     use rf_win::dock::winmove::Screen;
     use rf_win::switcher::chord::{Dir, Effect, Scope};
 
-    use super::{CardMenuRow, MenuChordAction, card_menu_plan, effect_while_menu_open, should_dismiss_on_deactivation};
+    use super::{CardMenuRow, MenuChordAction, card_menu_plan, drag_label_at, effect_while_menu_open, should_dismiss_on_deactivation};
+
+    #[test]
+    fn the_label_of_a_dragged_card_stays_by_the_pointer_and_inside_the_window() {
+        let (label, area) = ((100., 32.), (500., 290.));
+        assert_eq!(drag_label_at((200., 100.), label, area), (208., 114.), "below and right of the pointer, wherever the card was taken");
+        assert_eq!(drag_label_at((480., 100.), label, area).0, 396., "whole at the right edge");
+        assert_eq!(drag_label_at((420., 260.), label, area), (396., 222.), "over the desktops at the bottom: above the pointer");
+        assert_eq!(drag_label_at((-30., 100.), label, area).0, 4., "whole at the left edge");
+        assert_eq!(drag_label_at((10., 10.), label, (60., 20.)), (4., 4.), "a window too small for it: from its corner");
+    }
 
     #[test]
     fn card_menu_lists_monitors_only_with_two_or_more_and_marks_current() {
