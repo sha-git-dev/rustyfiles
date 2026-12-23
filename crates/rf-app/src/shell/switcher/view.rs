@@ -31,6 +31,9 @@ use crate::shell::desktops;
 use crate::t;
 use crate::theme::Palette as ThemePalette;
 
+/// How solid the live pictures are while a card is dragged (of 255).
+const DRAG_PICTURE_OPACITY: u8 = 64;
+
 /// Payload dragged from a window card onto a virtual desktop pill (or "+ New desktop") in Task View.
 #[derive(Clone)]
 struct DragWindow {
@@ -108,6 +111,8 @@ pub struct SwitcherView {
     /// What each card shows, once the pictures are registered (before: `None`, a plain box).
     pictures: Vec<Option<Picture>>,
     thumbs: Option<ThumbSet<Dwm>>,
+    /// The pictures are drawn faint: a card is being dragged (see `fade_pictures_for_drag`).
+    faded: bool,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
     /// The look at the foreground and the mouse every 50 ms while the switcher is open (it ends with the window).
@@ -237,6 +242,7 @@ impl SwitcherView {
             previous,
             pictures: vec![None; count],
             thumbs: None,
+            faded: false,
             popup: None,
             _watch: None,
             _guard: None,
@@ -308,6 +314,19 @@ impl SwitcherView {
         let mut set = ThumbSet::new(Dwm, self.hwnd);
         self.pictures = set.show(&cards).into_iter().map(Some).collect();
         self.thumbs = Some(set);
+        self.faded = false; // (new registrations are drawn solid)
+    }
+
+    /// The label of a dragged card is painted by this window, and DWM draws the live pictures over all it paints: they are faint
+    /// while a drag lasts, so the label is read across them. Asked at every look of the guard, which sees each way a drag ends.
+    fn fade_pictures_for_drag(&mut self, cx: &App) {
+        let dragging = cx.has_active_drag();
+        if self.faded != dragging
+            && let Some(set) = &mut self.thumbs
+        {
+            set.set_opacity(if dragging { DRAG_PICTURE_OPACITY } else { 255 });
+            self.faded = dragging;
+        }
     }
 
     /// While the window is open: a look at the foreground and the mouse every 50 ms. A click outside puts it away; a window that
@@ -321,7 +340,10 @@ impl SwitcherView {
             let mut been_front = false;
             loop {
                 cx.background_executor().timer(WATCH_EVERY).await;
-                let Ok((hooked, held, rect)) = this.update(cx, |this, cx| (this.hooked, this.hold_open(cx), this.layout.window)) else {
+                let Ok((hooked, held, rect)) = this.update(cx, |this, cx| {
+                    this.fade_pictures_for_drag(cx);
+                    (this.hooked, this.hold_open(cx), this.layout.window)
+                }) else {
                     break;
                 };
                 if held {
